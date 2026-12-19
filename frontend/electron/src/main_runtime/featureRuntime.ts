@@ -27,6 +27,7 @@ import { createActionFetcher } from '../actions/actionFetch';
 import { createActionFeedbackFetcher } from '../actions/actionFeedbackFetch';
 import { createChatFetcher } from '../chat/chatFetch';
 import { createTodoFetcher } from '../todos/todoFetch';
+import { createReadyFetcher } from '../todos/readyFetch';
 import { createSuggestionRatingFetcher } from '../suggestions/suggestionRating';
 import { createTodoImportFetcher } from '../todos/todoImportFetch';
 import { createActionLatestPageReader } from '../actions/actionLatestPageReader';
@@ -73,6 +74,7 @@ import { createHooksFetcher } from '../settings/hooksFetch';
 import { broadcastUiLanguage, loadUiLanguage } from '../ui/uiLanguage';
 import { getWelcomeSuggestionText } from '../ui/mainProcessCopy';
 import type { DesktopRuntime } from './desktopRuntime';
+import { createSuggestionPanelGate } from './suggestionPanelGate';
 import { postWelcomeSuggestion } from './welcomeSuggestion';
 import {
   createGlobalShortcutController,
@@ -130,23 +132,18 @@ export function createDesktopFeatureRuntime(params: FeatureRuntimeParams) {
     userDataDir: app.getPath('userData'),
     report: (reason) => params.logger?.warn?.('ONBOARDING_STATE_INVALID', { reason }),
   });
-  // Suggestion panels that would open over first-run setup wait for it to finish; History
-  // and the main window still receive them. They belong to the owner they arrived for.
-  const heldPanels: string[] = [];
-  const showNotification = (suggestionId: string): void => {
-    if (onboarding.get().status === 'in_progress') heldPanels.push(suggestionId);
-    else params.notificationWindow.showNotification(suggestionId);
-  };
+  const suggestionPanels = createSuggestionPanelGate((id) =>
+    params.notificationWindow.showNotification(id)
+  );
+  const showNotification = (id: string): void =>
+    suggestionPanels.offer(id, onboarding.get().status === 'in_progress');
   const setOnboardingState = (state: OnboardingState): OnboardingState => {
     const saved = onboarding.set(state);
     if (saved.status !== 'completed') return saved;
-    for (const suggestionId of heldPanels.splice(0)) {
-      try {
-        params.notificationWindow.showNotification(suggestionId);
-      } catch (error) {
-        // Setup is already saved as finished; the Suggestion stays in History.
-        params.logger?.error?.('HELD_SUGGESTION_PANEL_ERR', { err: error });
-      }
+    try {
+      suggestionPanels.showDeferred();
+    } catch (error) {
+      params.logger?.error?.('HELD_SUGGESTION_PANEL_ERR', { err: error });
     }
     return saved;
   };
@@ -264,6 +261,8 @@ export function createDesktopFeatureRuntime(params: FeatureRuntimeParams) {
     requestJson,
     getUserId,
   });
+  const todos = createTodoFetcher({ requestJson, getUserId, readState: actionReadState });
+  const ready = createReadyFetcher({ client: localBackendClient, getUserId });
   const actions = createActionFetcher({ requestJson, getUserId });
   const workspaceSettingsFetch = createWorkspaceSettingsFetcher({ requestJson, getUserId });
   // Since Electron 43 a dialog without defaultPath always opens in Downloads and the OS no
@@ -465,7 +464,7 @@ export function createDesktopFeatureRuntime(params: FeatureRuntimeParams) {
           ...createChatFetcher({ requestJson, getUserId }),
           getTurnState: orchestration.getChatTurnState,
         },
-        todos: createTodoFetcher({ requestJson, getUserId, readState: actionReadState }),
+        todos: { ...todos, ...ready },
         suggestionRatings: createSuggestionRatingFetcher({ requestJson, getUserId }),
         todoImports: createTodoImportFetcher({ requestJson, getUserId }),
         integrations: createIntegrationSettingsFetcher({ requestJson, getUserId }),
@@ -563,7 +562,7 @@ export function createDesktopFeatureRuntime(params: FeatureRuntimeParams) {
       // artifacts stay: the same backend may still be reading one.
       browsers.closeAll();
       params.notificationWindow.clearForOwnerChange();
-      heldPanels.length = 0;
+      suggestionPanels.discardDeferred();
       conversationOverlay.onOwnerChanged(null);
       latestActionPageReader.clear();
       orchestration.resetActionLive();
@@ -587,6 +586,7 @@ export function createDesktopFeatureRuntime(params: FeatureRuntimeParams) {
     initializeGlobalShortcut: shortcutController.initialize,
     openNewConversationOverlay: conversationOverlay.openNewConversationOverlay,
     readActionConversationPage: actions.readConversationPage,
+    readReadyFile: ready.readReadyFile,
     readRenderedPdf: browsers.htmlPreviewPdfs.readRendered,
     resolveOverlayBootstrap,
     reconnectOrchestration: orchestration.reconnect,
