@@ -650,12 +650,12 @@ async def test_proactive_job_commits_only_reviewed_snapshot(
                                     {
                                         "evidence_id": "insight",
                                         "modality": "text",
-                                        "quote": "Fixing the parser.",
+                                        "line": 2,
                                     },
                                     {
                                         "evidence_id": "file",
                                         "modality": "text",
-                                        "quote": quote,
+                                        "line": 1,
                                     },
                                 ],
                             }
