@@ -11,6 +11,9 @@ in English and Japanese: one short sentence per change, saying what changed for 
 - Instructions you give while correcting a result are kept for that project's later work.
 - Links to files a task produced keep opening after the task ends.
 - At most one suggestion opens on its own each time you start the app; the rest stay in History.
+- Ask Pantaray to revise a document to match a PDF in one of your project folders.
+- Pantaray can click buttons that stay in place on the screen after a page scrolls.
+- Responses from OpenAI models no longer hang after they finish.
 - Sending a message or stopping work no longer fails when Pantaray is busy saving.
 - Pantaray now gets its updates from github.com/KentoShimizu/pantaray.
 
@@ -22,6 +25,9 @@ in English and Japanese: one short sentence per change, saying what changed for 
 - 成果物を直すときに伝えた指示は、そのプロジェクトの以降の作業にも使われます。
 - 作業で作られたファイルへのリンクは、作業が終わったあとも開けます。
 - アプリを起動するたびに自動で開く提案は 1 件までになり、残りは履歴にあります。
+- プロジェクトのフォルダにある PDF に合わせて、資料を直すよう頼めます。
+- ページをスクロールしたあとも、画面上に固定されたボタンを Pantaray が押せます。
+- OpenAI のモデルの応答が、終わったあとに止まったままになることがなくなりました。
 - Pantaray が保存中でも、メッセージの送信や停止が失敗しなくなりました。
 - アップデートの取得先が github.com/KentoShimizu/pantaray になりました。
 
