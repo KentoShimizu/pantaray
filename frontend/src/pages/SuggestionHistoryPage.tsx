@@ -7,6 +7,7 @@ import { AiConnectionNotice } from '@/components/AiConnectionNotice';
 import { OpenWorkContext } from '@/components/action-conversation/sentMessageRefs';
 import { ChatView, type ChatViewHandle } from '@/components/chat/ChatView';
 import { useChatSession } from '@/components/chat/chatSession';
+import { ProjectCreateDialog } from '@/components/history/ProjectCreateDialog';
 import { HISTORY_SIDEBAR_ID, HistorySidebar } from '@/components/history/HistorySidebar';
 import {
   ORGANIZATION_EDIT_BUTTON_ID,
@@ -27,6 +28,7 @@ import {
   historyItemSelection,
   historySelectionSearch,
   parseHistorySelection,
+  parseRequestedCommentaryFile,
   parseRequestedFile,
   splitWorkKey,
   type HistorySelection,
@@ -343,7 +345,8 @@ const SuggestionHistoryPage = () => {
     document.getElementById(anchorId)?.focus();
   };
 
-  // The composers' Add project starts naming one in the sidebar, as its ＋ does.
+  // The sidebar's ＋, the TODO list's and the composers' Add project all open one dialog. It makes
+  // the project in the organization in view, and in none while all of them are.
   const [creatingProject, setCreatingProject] = useState(false);
   const addProject = () => setCreatingProject(true);
   // The Overlay's Add project brings the main window here with `?project=new`; the request is
@@ -356,9 +359,11 @@ const SuggestionHistoryPage = () => {
   // The address comes to name what is shown: a TODO's conversation as that TODO's, and a file an
   // Overlay chip asked for only once the pane took it, so the same chip pressed again asks once
   // more. The file waits while the work's TODO is not known, for that TODO's pane to take it.
-  const requestedFile = parseRequestedFile(location.search);
+  const requestedCommentaryFile = parseRequestedCommentaryFile(location.search);
+  const requestedFile = requestedCommentaryFile ? null : parseRequestedFile(location.search);
   const shownSearch =
-    !ownerKnown || (ownerTodoId === null && requestedFile === null)
+    !ownerKnown ||
+    (ownerTodoId === null && requestedFile === null && requestedCommentaryFile === null)
       ? null
       : selection === null
         ? todoSelectionSearch(todoSelection)
@@ -415,6 +420,7 @@ const SuggestionHistoryPage = () => {
           actionId={id}
           title={title}
           initialPreview={handedPreview?.actionId === id ? handedPreview.preview : null}
+          requestedCommentaryFile={requestedCommentaryFile}
           onAddProject={addProject}
           pageControls={closeToList}
         />
@@ -453,8 +459,7 @@ const SuggestionHistoryPage = () => {
       <HistorySidebar
         history={history}
         projects={workspace}
-        creatingProject={creatingProject}
-        onCreatingProjectChange={setCreatingProject}
+        onAddProject={addProject}
         todoNav={todoNav}
         selected={selection}
         onSelect={select}
@@ -470,11 +475,10 @@ const SuggestionHistoryPage = () => {
           onSelect={selectTodos}
           onOpenWork={select}
           onAddProject={addProject}
-          onCreateProject={workspace.createProject}
-          projectFailure={workspace.errorMessage}
           onWorkspaceChanged={workspace.reload}
           onPreviewOpenChange={setPreviewBesideTodo}
           requestedFile={requestedFile}
+          requestedCommentaryFile={requestedCommentaryFile}
           handedPreview={handedPreview}
         />
       ) : (
@@ -485,6 +489,17 @@ const SuggestionHistoryPage = () => {
           </OpenWorkContext.Provider>
         </div>
       )}
+      {creatingProject && settings ? (
+        <ProjectCreateDialog
+          workspace={workspace}
+          organizationId={
+            TODO_UX_ENABLED && scope.scope === 'organization'
+              ? (scope.organization_id ?? null)
+              : null
+          }
+          onClose={() => setCreatingProject(false)}
+        />
+      ) : null}
       {organizationDialog && settings ? (
         <OrganizationDialog
           organization={organizationDialog.organization}

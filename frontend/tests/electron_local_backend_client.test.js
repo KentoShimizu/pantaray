@@ -6,6 +6,8 @@ const {
   LocalBackendRequestError,
 } = require('../electron/dist/localBackend/client.js');
 
+const { createActionFeedbackFetcher } = require('../electron/dist/actions/actionFeedbackFetch.js');
+
 const ACTION_STATE_REQUEST = { path: '/v1/agents/users/u/actions/a/state', method: 'GET' };
 const readyClient = createLocalBackendClient({
   getRuntimeBackendUrl: () => 'http://127.0.0.1:61131',
@@ -449,4 +451,62 @@ test('The schedules list and switch reach the backend through the allowlist', as
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('feedback downloads are binary, bounded and scoped to the owner after the response', async (t) => {
+  const fileRoute = '/v1/agents/users/owner/actions/action-1/feedback-result/process-1/files/0';
+  const fileRequest = { path: fileRoute, method: 'GET' };
+  const selection = { actionId: 'action-1', processId: 'process-1', fileIndex: 0 };
+  const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  const binary = () =>
+    new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+  let owner = 'owner';
+  const fetcher = createActionFeedbackFetcher({ client: readyClient, getUserId: () => owner });
+
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).pathname, fileRoute);
+    assert.equal(options.headers.Authorization, 'Bearer token');
+    assert.equal(options.headers.Accept, 'application/octet-stream');
+    return binary();
+  });
+  assert.deepEqual(new Uint8Array(await fetcher.downloadFeedbackFile(selection)), bytes);
+  await assert.rejects(readyClient.requestBytes(fileRequest, 3), /exceeds the byte limit/);
+
+  fetch.mock.mockImplementation(async () => new Response('<p>not binary</p>'));
+  await assert.rejects(fetcher.downloadFeedbackFile(selection), /binary content type/);
+
+  fetch.mock.mockImplementation(async () => {
+    owner = 'next-owner';
+    return binary();
+  });
+  await assert.rejects(fetcher.downloadFeedbackFile(selection), /Local owner changed/);
+});
+
+test('feedback metadata keeps copy-ready text separate from optional requester notes', async (t) => {
+  const answer = 'Monthly: 120 credits.\nTotal: 1,440 credits.';
+  const notes = 'Confirm the recipient before sending.';
+  const result = {
+    process_id: 'process-1',
+    feedback_step_id: 'step-1',
+    expires_at: '2026-03-01T00:00:00Z',
+    answer,
+    files: [],
+  };
+  const fetcher = createActionFeedbackFetcher({ client: readyClient, getUserId: () => 'owner' });
+  const selection = { actionId: 'action-1' };
+  const withNotes = { ...result, notes };
+  const fetch = t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(JSON.stringify(withNotes))
+  );
+  assert.deepEqual(await fetcher.readFeedbackResult(selection), withNotes);
+
+  fetch.mock.mockImplementation(async () => new Response(JSON.stringify(result)));
+  assert.deepEqual(await fetcher.readFeedbackResult(selection), result);
+
+  fetch.mock.mockImplementation(
+    async () => new Response(JSON.stringify({ ...result, notes: ' \t' }))
+  );
+  await assert.rejects(fetcher.readFeedbackResult(selection));
 });

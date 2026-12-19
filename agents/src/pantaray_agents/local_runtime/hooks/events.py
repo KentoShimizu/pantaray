@@ -77,6 +77,24 @@ class ActionTurnEnded(_DomainEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class ActionFeedbackRequested(_DomainEvent):
+    """A user's follow-up was adopted by its Action."""
+
+    NAME: ClassVar[str] = "action.feedback_requested"
+    action_id: str
+    feedback_step_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActionFeedbackVerified(_DomainEvent):
+    """A background revision's independent assessment was committed."""
+
+    NAME: ClassVar[str] = "action.feedback_verified"
+    action_id: str
+    process_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class ChatMessageRecorded(_DomainEvent):
     """The user or Pantaray said something in the chat."""
 
@@ -225,6 +243,8 @@ HookEvent = (
     JobLifecycleEvent
     | InsightRecorded
     | ActionTurnEnded
+    | ActionFeedbackRequested
+    | ActionFeedbackVerified
     | ChatMessageRecorded
     | SuggestionDismissed
     | SuggestionRated
@@ -253,6 +273,8 @@ EVENT_NAMES: Final = frozenset(
     for event in (
         InsightRecorded,
         ActionTurnEnded,
+        ActionFeedbackRequested,
+        ActionFeedbackVerified,
         ChatMessageRecorded,
         SuggestionDismissed,
         SuggestionRated,

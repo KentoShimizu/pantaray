@@ -33,6 +33,7 @@ from pantaray_agents.local_runtime.memory_catalog.memory_indexes import (
     FACTS_INDEX_PATH,
     INDEX_OVERVIEW_HEADING,
     INSIGHTS_INDEX_PATH,
+    PROJECT_INSTRUCTIONS_PREFIX,
     opens_with_overview,
 )
 from pantaray_agents.local_runtime.memory_catalog.memory_run_binding import (
@@ -79,9 +80,13 @@ from pantaray_agents.local_runtime.tooling.repository.workspace_context import (
 )
 from pantaray_agents.schema.agent.memory_update import MemoryUpdateContext
 from pantaray_agents.tasks.memory_update_evidence import (
+    MemoryRequest,
+    load_memory_requests,
     render_chat_messages,
+    render_session_memories,
     render_short_insights,
     render_suggestion_feedback,
+    render_verified_feedback,
 )
 from pantaray_agents.tasks.types import (
     MemoryUpdateActionTerminal,
@@ -103,19 +108,6 @@ from pantaray_agents.utils.local_time import (
 # Memory no longer keeps this file. Revisions published before that still hold
 # it; a run edits and publishes its category without it.
 _RETIRED_DOCUMENT_PATH = "insights/todos.md"
-
-
-@dataclass(frozen=True, slots=True)
-class MemoryRequest:
-    """One note the Action's remember tool recorded in a turn this run binds."""
-
-    request_id: str
-    action_id: str
-    short_step_id: str
-    # The memory_note node's source_record_id, which the remember tool keys by
-    # the step that recorded it.
-    note_record_id: str
-    note: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,10 +182,19 @@ def prepare_memory_update_run(
             user_id=user_id,
             insight_ids=tuple(payload["short_insight_ids"]),
         )
-        memory_requests = _load_memory_requests(
+        with connection:
+            connection.execute("BEGIN")
+            verified_feedback = render_verified_feedback(
+                connection=connection,
+                user_id=user_id,
+                verified_process_ids=tuple(
+                    payload.get("verified_feedback_process_ids", ())
+                ),
+            )
+        memory_requests = load_memory_requests(
             connection=connection, user_id=user_id, terminals=terminals
         )
-        session_memories = _render_session_memories(
+        session_memories = render_session_memories(
             connection=connection, user_id=user_id, terminals=terminals
         )
         chat = payload.get("chat")
@@ -234,6 +235,7 @@ def prepare_memory_update_run(
             fact_id=fact_id,
             skipped=published,
             read_workspaces=True,
+            project_instruction_paths=verified_feedback.project_instruction_paths,
         )
     history_tools = (
         AgentExperienceActionHistoryTools(
@@ -256,7 +258,11 @@ def prepare_memory_update_run(
         user_id=user_id,
         run_id=job_id,
         short_term_insights=short_term_insights,
-        action_turns=_render_action_turns(terminals),
+        action_turns="\n\n".join(
+            item
+            for item in (_render_action_turns(terminals), verified_feedback.prompt)
+            if item
+        ),
         memory_requests=_render_memory_requests(memory_requests),
         memory_request_ids=tuple(request.request_id for request in memory_requests),
         session_memories=session_memories,
@@ -308,6 +314,7 @@ def open_memory_drafts(
     fact_id: str,
     skipped: frozenset[MemorySource],
     read_workspaces: bool,
+    project_instruction_paths: frozenset[str] = frozenset(),
 ) -> OpenMemoryDrafts:
     """Open a draft of every category not in ``skipped``, with the file,
     retrieval and memory_sql tools over them; with ``read_workspaces``, the
@@ -347,7 +354,9 @@ def open_memory_drafts(
                 )
             )
             base_drafts.append((source, draft))
-    router = MemoryDraftRouter(routes=tuple(routes))
+    router = MemoryDraftRouter(
+        routes=tuple(routes), project_instruction_paths=project_instruction_paths
+    )
     return OpenMemoryDrafts(
         router=router,
         base_drafts=tuple(base_drafts),
@@ -407,25 +416,43 @@ def missing_file_link_correction(router: MemoryDraftRouter) -> str:
             item.source_path for item in documents if editable.allows(item.source_path)
         ),
     )
-    if not missing:
-        return ""
-    return "\n".join(
-        (
-            "These links name a file that memory does not keep. Point each at "
-            "the file that now holds what it linked to, or remove it, then call "
-            "`completed` again.",
-            *(
-                f"- `{link.source_path}` links `{link.written}`"
-                + (
-                    ""
-                    if link.written == link.target_path
-                    else f", which is `{link.target_path}`"
-                )
-                + "."
-                for link in missing
-            ),
-        )
+    shared_index_links = missing_file_links(
+        tuple(
+            item
+            for item in documents
+            if not item.source_path.startswith(PROJECT_INSTRUCTIONS_PREFIX)
+        ),
+        sources=tuple(
+            path
+            for path in (FACTS_INDEX_PATH, INSIGHTS_INDEX_PATH)
+            if editable.allows(path)
+        ),
     )
+    corrections: list[str] = []
+    if missing:
+        corrections.extend(
+            (
+                "These links name a file that memory does not keep. Point each at "
+                "the file that now holds what it linked to, or remove it, then call "
+                "`completed` again.",
+                *(
+                    f"- `{link.source_path}` links `{link.written}`"
+                    + (
+                        ""
+                        if link.written == link.target_path
+                        else f", which is `{link.target_path}`"
+                    )
+                    + "."
+                    for link in missing
+                ),
+            )
+        )
+    corrections.extend(
+        f"- Remove the project instruction link `{link.written}` from `{link.source_path}`."
+        for link in shared_index_links
+        if link.target_path.startswith(PROJECT_INSTRUCTIONS_PREFIX)
+    )
+    return "\n".join(corrections)
 
 
 def resolve_memory_run_fact_id(
@@ -528,36 +555,6 @@ def _render_action_turns(
     )
 
 
-def _load_memory_requests(
-    *,
-    connection: sqlite3.Connection,
-    user_id: str,
-    terminals: tuple[MemoryUpdateActionTerminal, ...],
-) -> tuple[MemoryRequest, ...]:
-    requests: list[MemoryRequest] = []
-    for terminal in terminals:
-        rows = connection.execute(
-            _REMEMBER_STEPS_SQL,
-            (
-                user_id,
-                terminal["action_id"],
-                terminal["turn_start_step_number"],
-                terminal["turn_end_step_number"],
-            ),
-        ).fetchall()
-        for row in rows:
-            requests.append(
-                MemoryRequest(
-                    request_id=f"R{len(requests) + 1}",
-                    action_id=terminal["action_id"],
-                    short_step_id=str(row["short_step_id"]),
-                    note_record_id=f"{terminal['action_id']}:{row['step_id']}",
-                    note=str(row["note"]),
-                )
-            )
-    return tuple(requests)
-
-
 def _render_memory_requests(requests: tuple[MemoryRequest, ...]) -> str:
     # The note is the Action's own wording; JSON keeps it one literal string.
     return "\n".join(
@@ -566,72 +563,6 @@ def _render_memory_requests(requests: tuple[MemoryRequest, ...]) -> str:
         f"{json.dumps(request.note, ensure_ascii=False)}"
         for request in requests
     )
-
-
-def _render_session_memories(
-    *,
-    connection: sqlite3.Connection,
-    user_id: str,
-    terminals: tuple[MemoryUpdateActionTerminal, ...],
-) -> str:
-    # The session memory at a turn's end may have been written in an earlier
-    # turn of the same Action, so the search starts at the Action's first step.
-    entries: list[str] = []
-    for terminal in terminals:
-        row = connection.execute(
-            _SESSION_MEMORY_SQL,
-            (user_id, terminal["action_id"], 1, terminal["turn_end_step_number"]),
-        ).fetchone()
-        if row is not None:
-            entries.append(
-                f"- action_id: {terminal['action_id']} (step {row['short_step_id']}) "
-                f"content: {json.dumps(row['content'], ensure_ascii=False)}"
-            )
-    return "\n".join(entries)
-
-
-# A step retried under one short_step_id resolves to its latest attempt, as the
-# Action history tools resolve it, so only a call that finally succeeded counts.
-_RESOLVED_STEPS_CTE = """
-WITH ranked_steps AS (
-    SELECT
-        step_id, short_step_id, step_number, local_step_number, step_name,
-        status, created_at, tool_args,
-        ROW_NUMBER() OVER (
-            PARTITION BY short_step_id
-            ORDER BY
-                completed_at IS NULL ASC,
-                completed_at DESC,
-                created_at DESC,
-                step_id DESC
-        ) AS resolution_rank
-    FROM agent_action_steps
-    WHERE user_id = ? AND action_id = ? AND step_number BETWEEN ? AND ?
-      AND short_step_id IS NOT NULL
-)
-"""
-
-_REMEMBER_STEPS_SQL = (
-    _RESOLVED_STEPS_CTE
-    + """
-SELECT step_id, short_step_id, json_extract(tool_args, '$.args.note') AS note
-FROM ranked_steps
-WHERE resolution_rank = 1 AND step_name = 'tool::remember' AND status = 'success'
-ORDER BY step_number, local_step_number, created_at, short_step_id
-"""
-)
-
-_SESSION_MEMORY_SQL = (
-    _RESOLVED_STEPS_CTE
-    + """
-SELECT short_step_id, json_extract(tool_args, '$.args.content') AS content
-FROM ranked_steps
-WHERE resolution_rank = 1 AND step_name = 'tool::write_session_memory'
-  AND status = 'success'
-ORDER BY step_number DESC, local_step_number DESC, created_at DESC
-LIMIT 1
-"""
-)
 
 
 __all__ = [

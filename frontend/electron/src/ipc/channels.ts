@@ -114,6 +114,7 @@ export const validInvokeChannels = [
   'actionFile:open',
   // Main window: preview a file an Action names, or open it in its default app or another
   'actionFile:read',
+  'actionFile:readCommentary',
   'actionFile:openInApp',
   'actionFile:openWithApp',
   'actionFile:reveal',
@@ -143,6 +144,9 @@ export const validInvokeChannels = [
   'action:discardAttachment',
   'action:readConversationPage',
   'action:readToolOutputPage',
+  'action:readFeedbackResult',
+  'action:downloadFeedbackFile',
+  'action:discardFeedbackResult',
   // The single chat (main window only)
   'chat:sendMessage',
   'chat:listItems',
@@ -150,6 +154,12 @@ export const validInvokeChannels = [
   'chat:getTurnState',
   // The TODO list and its progress (main window only, but the panel adds one)
   'todos:list',
+  'todos:listReady',
+  'todos:readReadyFile',
+  'todos:adoptReady',
+  'todos:discardReady',
+  'todos:readAdoptedFileName',
+  'todos:downloadAdoptedFile',
   'todos:create',
   'todos:setCheck',
   'todos:setDue',

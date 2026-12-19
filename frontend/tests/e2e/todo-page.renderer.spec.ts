@@ -159,8 +159,7 @@ const GOALS: GoalView[] = [
   {
     project_id: 'estimate',
     text: '受注',
-    target: 10,
-    unit: '件',
+    target: { quantity: 10, unit: '件' },
     deadline: '2026-12-25',
     set_at: '2026-10-01T03:00:00.000Z',
   },
@@ -250,7 +249,10 @@ const SUGGESTION: OverlaySnapshot = {
 };
 
 /** A finished Action begun from a suggestion, with the reply that accepted it. */
-function actionFromSuggestion(actionId: string): ActionLiveUpdate {
+function actionFromSuggestion(
+  actionId: string,
+  finalOutput = '10 月分の変更点を下書きにまとめました。'
+): ActionLiveUpdate {
   const approved = {
     suggestion_id: 'suggestion-notes',
     content: '今週の変更点から、10 月分のリリースノートの下書きを作っておきましょうか。',
@@ -275,7 +277,7 @@ function actionFromSuggestion(actionId: string): ActionLiveUpdate {
             started_at: '2026-11-04T00:00:00.000000Z',
             completed_at: '2026-11-04T00:01:00.000000Z',
             completion_event_id: 'completion-1',
-            final_output: '10 月分の変更点を下書きにまとめました。',
+            final_output: finalOutput,
             error: null,
             entries: [
               {
@@ -342,7 +344,16 @@ async function openHome(page: Page, search = '', suggestion: OverlaySnapshot = S
       const importStarts: TodoImportStartRequest[] = [];
       const createRequests: TodoCreateRequest[] = [];
       const placeRequests: TodoPlaceRequest[] = [];
-      Object.assign(window, { importStarts, createRequests, placeRequests });
+      // The folders the next folder dialogs choose, and the ones registered meanwhile.
+      const folderPicks: string[] = [];
+      const addedFolders: { project_ids: string[]; real_path: string }[] = [];
+      Object.assign(window, {
+        importStarts,
+        createRequests,
+        placeRequests,
+        folderPicks,
+        addedFolders,
+      });
       type DraftGroups = {
         organization: string | null;
         project: string | null;
@@ -418,8 +429,10 @@ async function openHome(page: Page, search = '', suggestion: OverlaySnapshot = S
       const goalProgress = (projectId: string, shown: ProgressRecordView[]): GoalProgress => {
         const goal = goals.get(projectId);
         if (!goal) return { kind: 'no_goal', project_id: projectId };
+        if (goal.target === null) return { kind: 'no_target', goal };
+        const { target } = goal;
         const counted = shown.filter(
-          (record) => record.project_id === projectId && record.unit === goal.unit
+          (record) => record.project_id === projectId && record.unit === target.unit
         );
         if (counted.length === 0) return { kind: 'no_records', goal, other_unit_record_ids: [] };
         const total = counted.reduce((sum, record) => sum + record.quantity, 0);
@@ -427,7 +440,7 @@ async function openHome(page: Page, search = '', suggestion: OverlaySnapshot = S
           kind: 'measured',
           goal,
           total,
-          share: total / goal.target,
+          share: total / target.quantity,
           record_ids: counted.map((record) => record.record_id),
           other_unit_record_ids: [],
           expected_share: 0.4,
@@ -497,18 +510,38 @@ async function openHome(page: Page, search = '', suggestion: OverlaySnapshot = S
               read_access_scope: 'workspace',
               organizations,
               projects,
-              // 見積もり's folders, managed in a dialog from its menu.
-              folders: ['/Users/me/Developer/clients/xer/estimates', '/Users/me/Documents/xer'].map(
-                (path, index) => ({
-                  folder_id: `folder-${index}`,
-                  display_name: path.split('/').pop(),
-                  real_path: path,
-                  canonical_real_path: path,
-                  organization_ids: [],
-                  project_ids: ['estimate'],
-                })
-              ),
+              // 見積もり's folders, managed in a dialog from its menu, and those added since.
+              folders: [
+                ...['/Users/me/Developer/clients/xer/estimates', '/Users/me/Documents/xer'].map(
+                  (path) => ({ real_path: path, project_ids: ['estimate'] })
+                ),
+                ...addedFolders,
+              ].map((folder, index) => ({
+                folder_id: `folder-${index}`,
+                display_name: folder.real_path.split('/').pop(),
+                real_path: folder.real_path,
+                canonical_real_path: folder.real_path,
+                organization_ids: [],
+                project_ids: folder.project_ids,
+              })),
             }),
+            selectFolder: async () => {
+              const path = folderPicks.shift();
+              return path ? { canceled: false, path } : { canceled: true, path: null };
+            },
+            createFolder: async (input: { realPath: string; projectIds: string[] }) => {
+              // A folder this computer cannot read is refused by the backend.
+              if (input.realPath.endsWith('/unreadable')) throw new Error('refused');
+              addedFolders.push({ real_path: input.realPath, project_ids: input.projectIds });
+              return {
+                folder_id: `folder-added-${addedFolders.length}`,
+                display_name: input.realPath.split('/').pop(),
+                real_path: input.realPath,
+                canonical_real_path: input.realPath,
+                organization_ids: [],
+                project_ids: input.projectIds,
+              };
+            },
             createOrganization: async (input: {
               displayName: string;
               iconDataUrl: string | null;
@@ -656,11 +689,12 @@ async function openHome(page: Page, search = '', suggestion: OverlaySnapshot = S
               deleted.filter((item) => inScope(item.project_id, query)),
             progress: async (query: TodoProgressQuery) => progressPage(query),
             setGoal: async ({ project_id, ...goal }: TodoGoalRequest) => {
+              // The contract refuses a goal with neither words nor a target before this.
               const saved = {
                 ...goal,
                 project_id,
                 set_at: goals.get(project_id)?.set_at ?? '2026-11-04T03:00:00.000Z',
-              };
+              } as GoalView;
               goals.set(project_id, saved);
               return { kind: 'ok', result: saved };
             },
@@ -898,6 +932,8 @@ const createRequests = (page: Page) =>
     () => (window as unknown as { createRequests: TodoCreateRequest[] }).createRequests
   );
 
+const projectAddButton = (page: Page) =>
+  page.locator('.todo-project-add').getByRole('button', { name: 'プロジェクトを追加' });
 const sidebarOf = (page: Page) => page.getByRole('complementary', { name: 'TODO', exact: true });
 const railOf = (page: Page) => page.getByRole('group', { name: '組織' });
 const groups = (page: Page) => page.locator('section.todo-group');
@@ -959,7 +995,7 @@ test('the home lists every organization’s TODOs newest first with their places
     resubmit.getByRole('button', { name: '期限 11/6(金): 見積書を再提出する' })
   ).toHaveText('11/6(金)');
   await expect(rowOf(page, '古いブランチを消す').locator('.todo-row__state')).toHaveText(
-    '消してよい？'
+    '削除推奨'
   );
   // The list starts with the one line a TODO is written on, which adds to no place (その他).
   await expect(page.locator('.todo-new-line')).toHaveCount(1);
@@ -1186,6 +1222,86 @@ test('a selected TODO opens its conversation in the list’s place, where a repl
   await expect(list).toBeFocused();
 });
 
+test('task files stay on one row and later files can be opened from the keyboard', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 920, height: 740 });
+  await openHome(page, '?todo=t-notes');
+  const pane = page.getByRole('region', { name: 'リリースノートの下書きを書く' });
+  await expect(pane).toBeVisible();
+
+  const files = Array.from({ length: 8 }, (_, index) => `release-notes-part-${index + 1}.md`);
+  const paragraphs = Array.from(
+    { length: 18 },
+    (_, index) =>
+      `調査メモ ${index + 1}。今回の変更点と背景を整理し、公開前に確認する項目をまとめました。`
+  );
+  const finalOutput = [
+    ...paragraphs,
+    ...files.map((name) => `[${name}](pantaray-file:///work/${name})`),
+  ].join('\n\n');
+  await page.evaluate(
+    (detail) => window.dispatchEvent(new CustomEvent('test:conversation', { detail })),
+    actionFromSuggestion('action-notes', finalOutput)
+  );
+
+  const strip = pane.getByRole('group', { name: 'この作業の成果物' });
+  const chips = strip.getByRole('button');
+  await expect(chips).toHaveCount(files.length);
+  expect(
+    await chips.evaluateAll(
+      (buttons) => new Set(buttons.map((button) => button.getBoundingClientRect().top)).size
+    )
+  ).toBe(1);
+  expect(await strip.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  expect(await hasNoSideScroll(page)).toBe(true);
+  await saveScreenshot(strip, info, 'task-files-first');
+
+  await chips.first().focus();
+  for (let index = 1; index < files.length; index += 1) {
+    await page.keyboard.press('Tab');
+  }
+  const last = strip.getByRole('button', { name: /release-notes-part-8\.md/ });
+  await expect(last).toBeFocused();
+  await expect(last).toBeInViewport({ ratio: 1 });
+  expect(await strip.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+  await page.keyboard.press('Enter');
+  await expect(pane.getByRole('region', { name: 'release-notes-part-8.md' })).toBeVisible();
+  await expect(last).toHaveAttribute('aria-pressed', 'true');
+  await expect(strip).toBeInViewport({ ratio: 1 });
+  expect(await hasNoSideScroll(page)).toBe(true);
+});
+
+test('opening a file from the middle of a long answer keeps the conversation at the link', async ({
+  page,
+}) => {
+  await openHome(page, '?todo=t-notes');
+  const pane = page.getByRole('region', { name: 'リリースノートの下書きを書く' });
+  await expect(pane).toBeVisible();
+  const paragraph =
+    '今回の変更点と背景を整理し、公開前に確認する項目をまとめました。文章の折り返しが増えても、会話で読んでいる箇所を見失わないように確認します。';
+  const history = Array.from({ length: 24 }, (_, index) => `調査メモ ${index + 1}。 ${paragraph}`);
+  const finalOutput = [
+    ...history,
+    '[確認資料を開く](pantaray-file:///work/release-notes.md)',
+    ...history,
+  ].join('\n\n');
+  await page.evaluate(
+    (detail) => window.dispatchEvent(new CustomEvent('test:conversation', { detail })),
+    actionFromSuggestion('action-notes', finalOutput)
+  );
+  const link = pane.getByRole('link', { name: '確認資料を開く' });
+  await expect(link).toBeAttached();
+  await link.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+  await expect(link).toBeInViewport({ ratio: 1 });
+  const before = await link.boundingBox();
+  await link.click();
+  await expect(pane.getByRole('region', { name: 'release-notes.md' })).toBeVisible();
+  await expect(link).toBeInViewport({ ratio: 1 });
+  const after = await link.boundingBox();
+  expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(2);
+});
+
 test('the rail scopes the list to one organization, and a project shows its TODOs as one list', async ({
   page,
 }, info) => {
@@ -1197,13 +1313,13 @@ test('the rail scopes the list to one organization, and a project shows its TODO
     'true'
   );
   // Every place of the organization shows, its own TODOs in no project (その他) last even when
-  // empty, then the line a project is named on.
+  // empty, then the button that adds a project.
   await expect(groups(page).locator('.todo-group__head')).toHaveText([
     /^見積もり1 \/ 2$/,
     /^採用0 \/ 1$/,
     /^その他$/,
   ]);
-  await expect(page.getByRole('textbox', { name: 'プロジェクトを追加' })).toBeVisible();
+  await expect(projectAddButton(page)).toBeVisible();
   await capture(page, info, 'list-organization');
 
   // A group's new line heads its rows, adds to its project, and stays focused for the next line.
@@ -1669,13 +1785,21 @@ test('a TODO’s conversation takes the list’s place and closes to the list as
 test('a file open beside a TODO’s conversation folds the sidebar until it closes', async ({
   page,
 }, info) => {
-  await openHome(page, '', { ...SUGGESTION, artifacts: ['/Users/me/Documents/質問リスト.md'] });
+  await openHome(page, '', {
+    ...SUGGESTION,
+    suggestionText: Array.from(
+      { length: 24 },
+      (_, index) => `確認事項 ${index + 1}。 ${SUGGESTION.suggestionText.repeat(2)}`
+    ).join('\n\n'),
+    artifacts: ['/Users/me/Documents/質問リスト.md'],
+  });
   await page.getByRole('button', { name: /^来週の面接の質問リストを作る/ }).click();
   const pane = page.getByRole('region', { name: '来週の面接の質問リストを作る' });
   const chip = pane.getByRole('button', { name: 'MD 質問リスト.md' });
   await expect(sidebarOf(page)).toBeVisible();
   await chip.click();
   await expect(page.locator('.suggestion-task--split')).toBeVisible();
+  await expect(chip).toBeInViewport({ ratio: 1 });
   await expect(sidebarOf(page)).toHaveCount(0);
   expect(await hasNoSideScroll(page)).toBe(true);
   await capture(page, info, 'conversation-file');
@@ -1956,9 +2080,9 @@ test('an organization with no project yet adds a TODO in no project, and takes a
   });
 });
 
-test('an organization’s list keeps every place while it is written on, and names projects on its last line', async ({
+test('an organization’s list keeps every place while it is written on, and adds projects from its last button', async ({
   page,
-}, info) => {
+}) => {
   await openHome(page, '?scope=organization:xer');
   const hiring = page.getByRole('region', { name: '採用' });
   const other = page.getByRole('region', { name: 'その他' });
@@ -1975,34 +2099,85 @@ test('an organization’s list keeps every place while it is written on, and nam
   await expect(hiring.locator('.todo-group__head')).toHaveText(/^採用$/);
   await expect(hiringLine).toHaveValue('面接官を決める');
 
-  // A taken name stays on the line, told why under it.
-  const projectLine = page.getByRole('textbox', { name: 'プロジェクトを追加' });
-  await projectLine.fill('採用');
-  await projectLine.press('Enter');
-  await expect(page.locator('.todo-project-line').getByRole('alert')).toHaveText(
-    '採用 という名前のプロジェクトがすでにあります。'
-  );
-  await expect(projectLine).toHaveValue('採用');
-
-  // A new name is made in the organization, as the sidebar's ＋ makes it, above その他; the line
-  // empties and its group's line takes the focus.
-  await projectLine.fill('販路開拓');
-  await capture(page, info, 'project-line-typed');
-  await projectLine.press('Enter');
-  await expect(projectLine).toHaveValue('');
-  await expect(page.getByRole('textbox', { name: '販路開拓に TODO を追加' })).toBeFocused();
+  // A new project is made in the organization, as the sidebar's ＋ makes it, above その他.
+  await projectAddButton(page).click();
+  const dialog = page.getByRole('dialog', { name: 'プロジェクトを作成' });
+  await dialog.getByRole('textbox', { name: 'プロジェクト名' }).fill('販路開拓');
+  await dialog.getByRole('button', { name: '作成' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(projectAddButton(page)).toBeFocused();
   await expect(groups(page).locator('h3')).toHaveText(['見積もり', '採用', '販路開拓', 'その他']);
   await expect(
     sidebarOf(page).getByRole('button', { name: '販路開拓', exact: true })
   ).toBeVisible();
-  await capture(page, info, 'project-line-created');
 
   // Across all organizations the TODOs are one list with no places of their own, and no project
   // is named there.
   await railOf(page).getByRole('button', { name: 'すべての組織' }).click();
   await expect(page.getByRole('region', { name: 'すべての TODO' })).toBeVisible();
   await expect(groups(page)).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: 'プロジェクトを追加' })).toHaveCount(0);
+  await expect(projectAddButton(page)).toHaveCount(0);
+});
+
+test('the dialog that adds a project takes its folders and goal, and says what failed once it exists', async ({
+  page,
+}, info) => {
+  await openHome(page, '?scope=organization:xer');
+  await projectAddButton(page).click();
+  const dialog = page.getByRole('dialog', { name: 'プロジェクトを作成' });
+  const name = dialog.getByRole('textbox', { name: 'プロジェクト名' });
+  await expect(name).toBeFocused();
+  await expect(dialog.getByText('フォルダはまだありません。')).toBeVisible();
+  await capture(page, info, 'project-dialog-empty');
+
+  // Nothing is made without a name, nor with a goal half written.
+  await dialog.getByRole('button', { name: '作成' }).click();
+  await expect(dialog.getByText('プロジェクト名を入力してください。')).toBeVisible();
+  await name.fill('新製品');
+  await dialog.getByLabel('単位').fill('件');
+  await dialog.getByRole('button', { name: '作成' }).click();
+  await expect(dialog.getByText('量は 0 より大きい数で書いてください。')).toBeVisible();
+  await capture(page, info, 'project-dialog-invalid');
+
+  // A taken name is told in the dialog, which stays.
+  await name.fill('採用');
+  await dialog.getByLabel('単位').fill('');
+  await dialog.getByLabel('目標').fill('発売する');
+  await dialog.getByRole('button', { name: '作成' }).click();
+  await expect(dialog.getByRole('alert')).toHaveText(
+    '採用 という名前のプロジェクトがすでにあります。'
+  );
+
+  await name.fill('新製品');
+  for (const path of ['/Users/me/Developer/launch', '/Users/me/Developer/unreadable'])
+    await page.evaluate((picked) => {
+      (window as unknown as { folderPicks: string[] }).folderPicks.push(picked);
+    }, path);
+  for (let picks = 0; picks < 2; picks += 1)
+    await dialog.getByRole('button', { name: 'フォルダを追加' }).click();
+  await expect(dialog.getByRole('listitem')).toHaveCount(2);
+  await dialog.getByLabel('量').fill('10');
+  await dialog.getByLabel('単位').fill('件');
+  await capture(page, info, 'project-dialog-filled');
+  await page.setViewportSize({ width: 520, height: 640 });
+  await capture(page, info, 'project-dialog-narrow');
+  await page.setViewportSize({ width: 1360, height: 900 });
+
+  // One folder was refused after the project was made: the project stays, with its goal.
+  await dialog.getByRole('button', { name: '作成' }).click();
+  // The dialog is named by what it now says.
+  const created = page.getByRole('dialog', { name: '新製品 を作成しました。' });
+  await expect(created.getByRole('alert')).toContainText('/Users/me/Developer/unreadable');
+  await expect(created.getByRole('button', { name: '閉じる' })).toBeFocused();
+  await expect(sidebarOf(page).getByRole('alert')).toHaveCount(0);
+  await capture(page, info, 'project-dialog-failed');
+  await created.getByRole('button', { name: '閉じる' }).click();
+  await expect(created).toHaveCount(0);
+
+  await expect(sidebarOf(page).getByRole('button', { name: '新製品', exact: true })).toBeVisible();
+  await sidebarOf(page).getByRole('button', { name: '新製品 のメニュー' }).click();
+  await page.getByRole('menuitem', { name: '目標を設定' }).click();
+  await expect(page.getByRole('dialog').getByLabel('目標')).toHaveValue('発売する');
 });
 
 // Catches a TODO's conversation opened by its address, as a schedule in Settings opens it, showing
@@ -2053,13 +2228,19 @@ test('a TODO’s suggestion shows its schedule under its text and in the header,
   const pane = page.getByRole('region', { name: '来週の面接の質問リストを作る' });
   const cards = pane.getByRole('list', { name: 'この会話の予定' });
   await expect(cards).toHaveText(/^毎週月曜 9:00/);
-  // Under the suggestion's text, which says what it sends, and before its rating, which closes
-  // the suggestion; nothing sits on the reply field.
+  // Under the suggestion's text and before its rating, which closes the suggestion; nothing sits
+  // on the reply field.
   const text = pane.getByText('来週の面接に向けて', { exact: false });
   const rating = pane.getByRole('button', { name: '良い' });
   expect((await cards.boundingBox())!.y).toBeGreaterThan((await text.boundingBox())!.y);
   expect((await rating.boundingBox())!.y).toBeGreaterThan((await cards.boundingBox())!.y);
-  await expect(cards.getByText('面接の質問リストを見直して', { exact: false })).toBeHidden();
+  // What it sends shows under its time, with nothing to open.
+  const message = cards.locator('.conversation-schedule__message');
+  await expect(message).toBeVisible();
+  await expect(message).toHaveText(
+    '面接の質問リストを見直して、足りない観点を書き出してください。'
+  );
+  await expect(cards.getByText('送る内容')).toHaveCount(0);
   const toggle = cards.getByRole('switch');
   await expect(toggle).toBeChecked();
   await capture(page, info, 'suggestion-card-on');
@@ -2073,6 +2254,13 @@ test('a TODO’s suggestion shows its schedule under its text and in the header,
   const all = page.getByRole('dialog', { name: 'この会話の予定' });
   await expect(all).toContainText('毎週月曜 9:00、この会話を続けます。');
   await expect(all.getByRole('switch')).not.toBeChecked();
+  // The popover hangs from the header, a window drag region: without no-drag the app's window
+  // takes a click on 送る内容 as a drag, which a page click here cannot show.
+  await expect(all).toHaveCSS('-webkit-app-region', 'no-drag');
+  const folded = all.locator('details p');
+  await expect(folded).toBeHidden();
+  await all.getByText('送る内容').click();
+  await expect(folded).toBeVisible();
   await capture(page, info, 'suggestion-header-schedules');
   await all.getByRole('switch').click();
   await expect(toggle).toBeChecked();

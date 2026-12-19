@@ -3,6 +3,64 @@
 Each release's section becomes its notes on GitHub Releases. Write for people who use Pantaray,
 in English and Japanese: one short sentence per change, saying what changed for them, not how.
 
+## 0.7.3
+
+- Find finished drafts Pantaray prepared on its own in Ready, then add one to TODO or discard it.
+- Quote part of a finished result and ask for a change; Pantaray checks the revised version before showing it in the conversation.
+- Pantaray reviews slide decks against your request and project instructions before it presents them.
+- Instructions you give while correcting a result are kept for that project's later work.
+- Links to files a task produced keep opening after the task ends.
+- At most one suggestion opens on its own each time you start the app; the rest stay in History.
+- Sending a message or stopping work no longer fails when Pantaray is busy saving.
+- Pantaray now gets its updates from github.com/KentoShimizu/pantaray.
+
+---
+
+- Pantaray が自分で用意した成果物を「Ready」で確認し、TODO に追加するか破棄できます。
+- 成果物の一部を引用して直しを頼むと、Pantaray が修正版を確かめてから会話に表示します。
+- スライド資料は、依頼内容とプロジェクトの指示に照らして確認してから表示します。
+- 成果物を直すときに伝えた指示は、そのプロジェクトの以降の作業にも使われます。
+- 作業で作られたファイルへのリンクは、作業が終わったあとも開けます。
+- アプリを起動するたびに自動で開く提案は 1 件までになり、残りは履歴にあります。
+- Pantaray が保存中でも、メッセージの送信や停止が失敗しなくなりました。
+- アップデートの取得先が github.com/KentoShimizu/pantaray になりました。
+
+## 0.7.2
+
+- Keep working in long conversations, with older steps available when Pantaray needs to look them up.
+- Resume affected conversations when the results of their parallel steps are still saved.
+- Add a request while Pantaray is working and get results for the requests that are still active.
+- See whether the conversation reached its input limit or could not resume.
+- Browse task files in a horizontally scrolling row and keep your place in the conversation when opening a file.
+
+---
+
+- 長い会話でも作業を続けられ、Pantaray は必要に応じて以前の手順や結果を参照できます。
+- 並列処理の結果が保存されている会話で、再開に失敗していた作業を続けられます。
+- 作業中に依頼を追加すると、引き続き有効な依頼それぞれの結果を確認できます。
+- 会話が入力上限に達した場合と、会話を再開できなかった場合で、異なる案内が表示されます。
+- タスクの成果物は横にスクロールして確認でき、ファイルを開いても会話の表示位置を保ちます。
+
+## 0.7.1
+
+- Create a project and add its folders and goal in one dialog.
+- Set a project goal in words, as a number with a unit, or both, with an optional deadline.
+- Read what a schedule will send on its card or open it from the conversation header.
+- The TODO list labels Pantaray's deletion suggestions and shows reply requests and run errors in the conversation.
+- Pantaray prepares more of the work before showing a suggestion and asks for approval for the step that needs it.
+- Continue sending messages in long conversations and resume work after an interrupted run.
+- See the reply to a message you sent while Pantaray was still working, without having to stop the run.
+
+---
+
+- プロジェクトの作成と、フォルダ・目標の設定を、ひとつのダイアログで行えます。
+- プロジェクトの目標は文章、単位付きの数値、またはその両方で設定でき、期限は任意です。
+- 予定の「送る内容」をカードで読んだり、会話のヘッダーから開いたりできます。
+- TODO 一覧に「削除推奨」を表示し、返信待ちや実行エラーは会話で確認できます。
+- Pantaray が提案を出す前に進められる作業を済ませ、承認が必要な操作は確認します。
+- 長く続いた会話でもメッセージを送り続けられ、処理が途中で止まった場合も作業を再開できます。
+- Pantaray の処理中に送ったメッセージへの返信が、停止操作をしなくても表示されます。
+
 ## 0.7.0
 
 The stable release of 0.7.0. Coming from 0.6.3, this is what changes for you.

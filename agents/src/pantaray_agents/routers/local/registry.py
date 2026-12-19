@@ -7,6 +7,8 @@ from pantaray_agents.routers import (
     action,
     action_approval,
     action_browser,
+    action_commentary_files,
+    action_feedback_results,
     action_messages,
     action_screen_capture,
     action_tool_output,
@@ -15,6 +17,7 @@ from pantaray_agents.routers import (
     history,
     hooks,
     integrations,
+    ready_suggestions,
     suggestion,
     todo_imports,
     todo_progress,
@@ -27,7 +30,10 @@ from pantaray_agents.routers.history_overlay import router as history_overlay_ro
 
 def register_local_routers(app: FastAPI) -> None:
     app.include_router(suggestion.router)
+    app.include_router(ready_suggestions.router)
     app.include_router(action.router)
+    app.include_router(action_feedback_results.router)
+    app.include_router(action_commentary_files.router)
     app.include_router(action_approval.router)
     app.include_router(action_messages.router)
     app.include_router(action_tool_output.router)

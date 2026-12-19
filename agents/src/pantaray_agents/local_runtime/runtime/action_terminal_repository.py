@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from pantaray_agents.action_status import FinalizeActionTerminalCommand
+from pantaray_agents.action_status import (
+    ACTION_FAILURE_STAGE_RUNNING_FAILED,
+    FinalizeActionTerminalCommand,
+)
+from pantaray_agents.local_runtime.action_conversation.history_row_summary import (
+    linked_document_paths,
+)
 from pantaray_agents.local_runtime.hooks.events import ActionTurnEnded
 from pantaray_agents.local_runtime.hooks.inbox import record_event
 from pantaray_agents.local_runtime.memory_catalog.models import MemoryRevision
@@ -26,12 +34,14 @@ from pantaray_agents.local_runtime.suggestion_state.public_process_events import
 from pantaray_agents.local_runtime.suggestion_state.shared import configure_connection
 from pantaray_agents.schema.agent.action import RuntimeStateCheckpointPayload
 
+from .action_document_review_receipt import action_document_review_matches
 from .action_subagent_parent_lifecycle import (
     ActionChildSettlementPendingError,
     resolve_action_terminal_cancel_winner_in_connection,
     settle_action_subagent_children_in_connection,
 )
 from .action_subagent_process_stop import stop_action_subagent_processes
+from .action_terminal_feedback_artifacts import capture_terminal_feedback_artifacts
 from .action_terminal_handoff import (
     apply_action_terminal_handoff_in_connection,
     validate_action_terminal_handoff_in_connection,
@@ -41,6 +51,7 @@ from .action_terminal_memory import (
     load_completed_action_turn_binding_in_connection,
     publish_action_memory_in_connection,
 )
+from .action_terminal_replay import read_action_terminal_replay_in_connection
 from .process_events import append_process_event_in_connection
 
 
@@ -69,42 +80,92 @@ class ActionTerminalRepository:
             parent_process_id=command.process_id,
         )
 
-        with sqlite3.connect(self.db_path) as connection:
+        final_output = command.final_output
+        snapshot_attempted = False
+        snapshot = None
+        needs_snapshot = command.action_status == "success" and bool(
+            final_output and linked_document_paths((final_output,))
+        )
+        with closing(sqlite3.connect(self.db_path)) as connection:
             configure_connection(connection, self.busy_timeout_ms)
-            with immediate_transaction(connection):
-                # The durable Stop fence decides the winner before the replay
-                # branch reads it back, so one event id always resolves to the
-                # status this transaction persisted.
-                winner = resolve_action_terminal_cancel_winner_in_connection(
-                    connection=connection,
-                    command=command,
-                    job_id=job_id,
-                )
-                if _internal_stream_end_exists(
-                    connection=connection,
-                    process_id=winner.process_id,
-                    event_id=winner.process_completed_event_id,
-                ):
-                    return finalize_action_job_terminal_in_connection(
-                        connection=connection,
-                        command=winner,
-                        job_id=job_id,
+            while True:
+                with immediate_transaction(connection):
+                    # Resolve the durable Stop fence before replaying the event.
+                    winner = resolve_action_terminal_cancel_winner_in_connection(
+                        connection=connection, command=command, job_id=job_id
                     )
-                # A live child keeps its claims until its own worker settles it,
-                # so the recorded cancel requests are committed without the
-                # parent terminal and the caller retries this transaction.
-                settled = settle_action_subagent_children_in_connection(
-                    connection=connection,
+                    if snapshot_attempted and winner.action_status == "canceled":
+                        # Stop can commit its own terminal while file I/O runs.
+                        stopped = connection.execute(
+                            "SELECT terminal_event_id FROM processes "
+                            "WHERE process_id = ? AND status = 'canceled'",
+                            (winner.process_id,),
+                        ).fetchone()
+                        if (
+                            stopped is not None
+                            and not action_run_terminal_is_pending_in_connection(
+                                connection=connection,
+                                command=winner,
+                                job_id=job_id,
+                                physical_run_only=False,
+                            )
+                        ):
+                            winner = replace(
+                                winner, process_completed_event_id=stopped[0]
+                            )
+                    replay = read_action_terminal_replay_in_connection(
+                        connection=connection, command=winner
+                    )
+                    if replay is not None:
+                        return replay
+                    # Commit cancel requests and wait for live children to
+                    # release their resource claims before freezing files.
+                    if not settle_action_subagent_children_in_connection(
+                        connection=connection, command=winner, job_id=job_id
+                    ):
+                        break
+                    if (
+                        not needs_snapshot
+                        or snapshot_attempted
+                        or winner.action_status != "success"
+                    ):
+                        if (
+                            winner.action_status == "success"
+                            and not action_document_review_matches(
+                                connection,
+                                process_id=winner.process_id,
+                                answer=winner.final_output,
+                                snapshot=snapshot,
+                            )
+                        ):
+                            winner = replace(
+                                winner,
+                                action_status="error",
+                                failure_code="ACTION_REVIEWED_DOCUMENT_CHANGED",
+                                failure_stage=ACTION_FAILURE_STAGE_RUNNING_FAILED,
+                                failure_message_public="A document changed before publication. The reviewed document was not delivered.",
+                                final_output=None,
+                                memory_draft_json=None,
+                            )
+                            runtime_state_checkpoint = None
+                        return self._finalize_settled_parent(
+                            connection=connection,
+                            command=winner,
+                            job_id=job_id,
+                            runtime_state_checkpoint=runtime_state_checkpoint,
+                        )
+                    validate_action_terminal_handoff_in_connection(
+                        connection=connection, command=winner, job_id=job_id
+                    )
+                # File I/O runs outside the write lock. Recheck Stop and handoff
+                # authority before publishing the result or starting the next turn.
+                snapshot = await asyncio.to_thread(
+                    capture_terminal_feedback_artifacts,
+                    db_path=self.db_path,
+                    busy_timeout_ms=self.busy_timeout_ms,
                     command=winner,
-                    job_id=job_id,
                 )
-                if settled:
-                    return self._finalize_settled_parent(
-                        connection=connection,
-                        command=winner,
-                        job_id=job_id,
-                        runtime_state_checkpoint=runtime_state_checkpoint,
-                    )
+                snapshot_attempted = True
         raise ActionChildSettlementPendingError(
             f"Action {command.action_id} still owns an unsettled subagent child"
         )
@@ -150,26 +211,11 @@ def finalize_action_job_terminal_in_connection(
     command: FinalizeActionTerminalCommand,
     job_id: str,
 ) -> ActionTerminalProjectionResult:
-    if _internal_stream_end_exists(
-        connection=connection,
-        process_id=command.process_id,
-        event_id=command.process_completed_event_id,
-    ):
-        existing_sequence = read_public_process_event_sequence(
-            connection=connection,
-            event_id=command.process_completed_event_id,
-            suggestion_id=command.suggestion_id,
-            action_id=command.action_id,
-            event_name="process_completed",
-        )
-        if existing_sequence is None:
-            raise MigrationError(
-                "stream_end exists without public process_completed event"
-            )
-        return _build_projection_result_from_command(
-            command,
-            process_completed_sequence=existing_sequence,
-        )
+    replay = read_action_terminal_replay_in_connection(
+        connection=connection, command=command
+    )
+    if replay is not None:
+        return replay
     _interrupt_pending_approval_sessions(connection=connection, command=command)
 
     projection_result = finalize_action_terminal_projection(
@@ -423,39 +469,6 @@ def _interrupt_pending_approval_sessions(
         """,
         (command.completed_at, command.user_id, command.action_id),
     )
-
-
-def _build_projection_result_from_command(
-    command: FinalizeActionTerminalCommand,
-    *,
-    process_completed_sequence: int,
-) -> ActionTerminalProjectionResult:
-    return ActionTerminalProjectionResult(
-        process_completed_sequence=process_completed_sequence,
-        action_status=command.action_status,
-        action_failure_code=command.failure_code,
-        final_output=command.final_output,
-        failure_stage=command.failure_stage,
-        failure_message_public=command.failure_message_public,
-    )
-
-
-def _internal_stream_end_exists(
-    *,
-    connection: sqlite3.Connection,
-    process_id: str,
-    event_id: str,
-) -> bool:
-    row = connection.execute(
-        """
-        SELECT 1
-        FROM process_events
-        WHERE process_id = ? AND event_id = ? AND event_name = 'stream_end'
-        LIMIT 1
-        """,
-        (process_id, event_id),
-    ).fetchone()
-    return row is not None
 
 
 def _update_runtime_terminal_rows(

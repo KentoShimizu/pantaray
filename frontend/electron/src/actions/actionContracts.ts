@@ -156,15 +156,13 @@ export const ActionMessageRequestSchema = z
         project_refs: ActionProjectRefsSchema.optional(),
         files: ActionFileAttachmentsSchema.optional(),
         work_refs: ActionWorkRefsSchema.optional(),
+        feedback_source_step_id: ActionMessageIdSchema.optional(),
       })
       .strict(),
   })
   .strict();
 
-/**
- * 「再開」は押しただけの操作で、送る本文がない。message_id だけが冪等キーとして
- * 要る（応答を取りこぼした再送が二つ目の run を開かないため）。
- */
+/** Resume has no message body. Its message ID makes a repeated request idempotent. */
 export const ActionResumeRequestSchema = z
   .object({
     actionId: CanonicalIdentitySchema,
@@ -285,9 +283,9 @@ const AssistantEntrySchema = z
     step_id: CanonicalIdentitySchema,
     step_number: z.number().int().positive(),
     content: NonBlankTextSchema,
+    feedback_source_step_id: CanonicalIdentitySchema.optional(),
   })
   .strict();
-
 const ToolEntrySchema = z
   .object({
     step_kind: z.literal('tool'),

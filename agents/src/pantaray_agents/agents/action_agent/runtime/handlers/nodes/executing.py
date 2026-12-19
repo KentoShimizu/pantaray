@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
+from pantaray_agents.action_status import ACTION_FAILURE_CODE_CONTEXT_CAPACITY_EXCEEDED
 from pantaray_agents.agents.action_agent.runtime.error_redaction import (
     emit_redacted_agent_error,
 )
@@ -16,6 +17,8 @@ from pantaray_agents.agents.action_agent.runtime.handlers.nodes.assistant_messag
     prepare_llm_turn_commit,
 )
 from pantaray_agents.agents.action_agent.runtime.handlers.tool_runtime.submit_final_answer import (
+    FINAL_ANSWER_TOOL_IDS,
+    document_review_sender,
     end_turn_with_reply,
 )
 from pantaray_agents.agents.action_agent.runtime.models.tool_call import (
@@ -45,7 +48,6 @@ from pantaray_agents.agents.action_agent.services.token_accounting_service impor
     StateTokenSink,
 )
 from pantaray_agents.agents.action_agent.tools import (
-    DRAFT_FINAL_ANSWER_TOOL_ID,
     TOOL_CONCURRENCY,
     build_native_action_tools,
     select_supervisor_act_tool_ids,
@@ -359,7 +361,7 @@ async def execution_think_step(  # noqa: C901
         except ContextCapacityExceeded as exc:
             error = runtime.services.response.build_agent_error(
                 error_type="context_capacity_exceeded",
-                error_code="ACTION_CONTEXT_CAPACITY_EXCEEDED",
+                error_code=ACTION_FAILURE_CODE_CONTEXT_CAPACITY_EXCEEDED,
                 error_message=str(exc),
             )
             await emit_redacted_agent_error(runtime.emit_error, error)
@@ -443,8 +445,8 @@ async def execution_think_step(  # noqa: C901
         accepted_turn = native_turn
         accepted_provider_turn = reply.provider_turn
         accepted_fingerprint = sent.fingerprint
-        if DRAFT_FINAL_ANSWER_TOOL_ID in native_turn.dropped_call_names or any(
-            call.tool_id == DRAFT_FINAL_ANSWER_TOOL_ID for call in accepted_calls
+        if FINAL_ANSWER_TOOL_IDS.intersection(native_turn.dropped_call_names) or any(
+            call.tool_id in FINAL_ANSWER_TOOL_IDS for call in accepted_calls
         ):
             accepted_turn = native_turn.model_copy(update={"messages": []})
         break
@@ -476,8 +478,8 @@ async def execution_think_step(  # noqa: C901
     state = copy.deepcopy(state)
     # A reply without tool calls ends the turn, its text the final answer.
     if accepted_turn is not None and not accepted_turn.calls:
-        think_notice = end_turn_with_reply(
-            state, "\n\n".join(message.text for message in accepted_turn.messages)
+        think_notice, accepted_turn = await end_turn_with_reply(
+            state, accepted_turn, send_tool_call=document_review_sender(agent, state)
         )
     llm_turn = (
         prepare_llm_turn_commit(
@@ -581,7 +583,13 @@ async def execution_think_step(  # noqa: C901
         for message in llm_turn.messages:
             await runtime.emit_action_step(
                 ActionAssistantMessageEmission(
-                    step_id=message.step_id, step_number=message.step_number
+                    step_id=message.step_id,
+                    step_number=message.step_number,
+                    commentary=(
+                        message.content
+                        if message.assistant_phase == "commentary"
+                        else None
+                    ),
                 )
             )
 

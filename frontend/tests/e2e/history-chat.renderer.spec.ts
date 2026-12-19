@@ -1,5 +1,12 @@
+import { readFile } from 'node:fs/promises';
 import { test, expect, type Page } from '@playwright/test';
 import type { Plugin, ViteDevServer } from 'vite';
+import {
+  parseActionConversationPage,
+  type ActionMessageRequest,
+} from '../../electron/src/actions/actionContracts';
+import type { ActionFeedbackResult } from '../../electron/src/actions/actionFeedbackFetch';
+import type { ActionLiveUpdate } from '../../electron/src/actions/actionLiveCore';
 import type { ChatItem, ChatItemPage } from '../../electron/src/chat/chatContracts';
 import type { ConversationHistoryListItem } from '../../electron/src/history/historyContracts';
 import { waitForAnimationsToSettle } from './animations';
@@ -133,13 +140,20 @@ const HISTORY: ConversationHistoryListItem[] = [
 async function installBridge(
   page: Page,
   chatPage: ChatItemPage = CHAT,
-  historyItems: ConversationHistoryListItem[] = HISTORY
+  historyItems: ConversationHistoryListItem[] = HISTORY,
+  feedbackUpdate?: ActionLiveUpdate
 ) {
   await page.addInitScript(
-    ({ chat, history }) => {
+    ({ chat, history, feedbackUpdate }) => {
       localStorage.setItem('pantaray_ui_language', 'ja');
       const noop = () => {};
       let sequence = 100;
+      let feedback: ActionFeedbackResult | null = null;
+      if (feedbackUpdate) {
+        window.addEventListener('test:feedback', (event) => {
+          feedback = (event as CustomEvent<ActionFeedbackResult | null>).detail;
+        });
+      }
       Object.defineProperty(window, 'electron', {
         value: {
           ipcRenderer: { on: () => noop, send: noop },
@@ -251,13 +265,46 @@ async function installBridge(
             }),
             attachImage: async () => ({ kind: 'rejected', reason: 'failed' }),
             discardAttachment: async () => undefined,
-            openConversation: () => new Promise(() => {}),
-            onConversationUpdated: () => noop,
+            openConversation: feedbackUpdate ? async () => undefined : () => new Promise(() => {}),
+            onConversationUpdated: (callback: (update: ActionLiveUpdate) => void) => {
+              if (feedbackUpdate) callback(feedbackUpdate);
+              return noop;
+            },
+            ...(feedbackUpdate
+              ? {
+                  submitMessage: async (request: ActionMessageRequest) => {
+                    const html = document.documentElement;
+                    html.dataset.actionSubmissions = JSON.stringify([
+                      ...JSON.parse(html.dataset.actionSubmissions ?? '[]'),
+                      request,
+                    ]);
+                    if (request.target.kind !== 'existing')
+                      throw new Error('Expected an existing Action');
+                    await window.electron?.actions?.updateDraft({
+                      work: `action:${request.target.action_id}`,
+                      draft: {
+                        text: request.message.content,
+                        mentions: [],
+                        quotes: [],
+                        attachments: [],
+                        retry: request,
+                      },
+                    });
+                    throw new Error('Simulated disconnected renderer bridge');
+                  },
+                  readFeedbackResult: async () => feedback,
+                  downloadFeedbackFile: async () =>
+                    new TextEncoder().encode('<p>Verified sample</p>').buffer,
+                  discardFeedbackResult: async () => {
+                    feedback = null;
+                  },
+                }
+              : {}),
           },
         },
       });
     },
-    { chat: chatPage, history: historyItems }
+    { chat: chatPage, history: historyItems, feedbackUpdate }
   );
   await installTaskDrafts(page);
   await page.goto(`${baseUrl}#/history`);
@@ -495,6 +542,7 @@ test('text in either side’s bubbles, with its quote and link, copies with the 
   });
   const chat = page.getByRole('list', { name: 'Pantaray とのチャット' });
   await expect(chat.getByRole('link', { name: '見積書' })).toBeVisible();
+  await expect(chat.locator('[data-action-commentary-id]')).toHaveCount(0);
   const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
 
   await dragAcross(page, '.chat-row--mine .chat-bubble__text');
@@ -634,4 +682,166 @@ test('a suggestion the user has not answered has a chip and opens in the detail 
       name: '来週の登壇資料、構成案からスライドの下書きを作っておきましょうか？',
     })
   ).toBeVisible();
+});
+
+test('a verified revision can be saved or discarded and commentary quotes retain their source on retry', async ({
+  page,
+}, info) => {
+  const fixedTime = '2026-12-10T00:00:00.000Z';
+  await page.clock.install({ time: new Date(fixedTime) });
+  await installBridge(page, CHAT, HISTORY, {
+    kind: 'action_updated',
+    snapshot: {
+      actionId: 'estimate',
+      page: parseActionConversationPage({
+        action: {
+          action_id: 'estimate',
+          suggestion_id: null,
+          status: 'success',
+          latest_run_id: 'run-1',
+          approved_suggestion: null,
+          resumable: false,
+        },
+        runs: [
+          {
+            run_id: 'run-1',
+            status: 'success',
+            started_at: '2026-12-09T23:00:00.000000Z',
+            completed_at: '2026-12-09T23:01:00.000000Z',
+            completion_event_id: 'finished',
+            final_output: '数量と前提を見積書にまとめました。',
+            error: null,
+            entries: [
+              {
+                step_kind: 'assistant',
+                step_id: 'commentary-3',
+                feedback_source_step_id: 'commentary-3',
+                step_number: 3,
+                content: '見積書を**初期設定**までに絞ります。',
+              },
+              ...[
+                { sequence: 2, content: '納期と対象範囲を明確にして。' },
+                { sequence: 1, content: '見積書のたたき台を作って。' },
+              ].map(({ sequence, content }) => ({
+                step_kind: 'user',
+                step_id: `step-${sequence}`,
+                step_number: sequence,
+                content,
+                chat_note: null,
+                approved_suggestion: null,
+                message_id: `message-${sequence}`,
+                accepted_sequence: sequence,
+                images: [],
+                project_refs: [],
+                status: 'adopted',
+              })),
+            ],
+          },
+        ],
+        unadopted_messages: [],
+        next_cursor: null,
+      }),
+      pageVersion: 1,
+      transientToolSteps: [],
+      approvalBlockers: [],
+      userBrowserWaits: [],
+      appBrowserLive: false,
+      lifecycle: null,
+    },
+  });
+  await sidebarOf(page)
+    .getByRole('button', { name: /^見積書のたたき台を作る/ })
+    .click();
+  await expect(page.getByText('数量と前提を見積書にまとめました。')).toBeVisible();
+  const card = page.getByRole('region', { name: '検証済みの修正版' });
+  await expect(card).toHaveCount(0);
+
+  const update = (processId: string, expireAfterMs: number) =>
+    page.evaluate(
+      ({ processId: id, expireAfterMs: delay }) => {
+        window.dispatchEvent(
+          new CustomEvent('test:feedback', {
+            detail: {
+              process_id: id,
+              feedback_step_id: 'step-2',
+              expires_at: new Date(Date.now() + delay).toISOString(),
+              answer: '納期を発注から10営業日と明記し、対象範囲を設計と初期設定に絞りました。',
+              files: [{ file_index: 0, name: '見積書_修正版.html' }],
+            } satisfies ActionFeedbackResult,
+          })
+        );
+      },
+      { processId, expireAfterMs }
+    );
+  await update('verified-1', 120_000);
+  // No new Action event is needed when the separate verifier finishes.
+  await page.clock.fastForward(15_000);
+  await expect(card).toBeVisible();
+  await card.scrollIntoViewIfNeeded();
+  await waitForAnimationsToSettle(page);
+  await saveScreenshot(page, info, 'verified-revision-desktop');
+
+  const save = card.getByRole('button', { name: '見積書_修正版.htmlを保存' });
+  await save.focus();
+  await expect(save).toBeFocused();
+  const downloading = page.waitForEvent('download');
+  await page.keyboard.press('Enter');
+  const download = await downloading;
+  expect(download.suggestedFilename()).toBe('見積書_修正版.html');
+  expect(await readFile((await download.path())!, 'utf8')).toBe('<p>Verified sample</p>');
+  await expect(page).toHaveURL(/action:estimate$/);
+
+  await page.setViewportSize({ width: 620, height: 780 });
+  await expect(card).toBeVisible();
+  await saveScreenshot(page, info, 'verified-revision-narrow');
+  expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.clock.fastForward(120_001);
+  await expect(card).toHaveCount(0);
+  await expect(page.locator('.action-task__conversation')).toBeFocused();
+
+  await update('verified-2', 120_000);
+  // A foreground return checks the current result again.
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(card).toBeVisible();
+  const discard = card.getByRole('button', { name: '捨てる' });
+  await discard.focus();
+  await page.keyboard.press('Enter');
+  await expect(card).toHaveCount(0);
+  await expect(page.locator('.action-task__conversation')).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(card).toHaveCount(0);
+
+  await page
+    .locator('.action-conversation__work-header > .action-conversation__disclosure')
+    .last()
+    .click();
+  await page.setViewportSize({ width: 1200, height: 860 });
+  await dragAcross(page, '[data-action-commentary-id="commentary-3"] p');
+  const add = page.getByRole('button', { name: '返信に追加' });
+  // The selection opens the same keyboard-reachable control and comment field as an ordinary quote.
+  await add.focus();
+  await add.press('Enter');
+  const comment = page.getByRole('textbox', { name: '選んだ部分へのコメント' });
+  await expect(comment).toBeFocused();
+  await comment.fill('対象に基本設計も加えてください。');
+  await comment.press('Enter');
+  const reply = page.getByRole('textbox', { name: 'メッセージ', exact: true });
+  await expect(reply).toBeFocused();
+  await expect(page.getByText('対象に基本設計も加えてください。')).toBeVisible();
+  await saveScreenshot(page, info, 'main-window-commentary-quote');
+  await reply.press('Enter');
+  const retryQuote = page.getByRole('button', { name: '同じメッセージを再送' });
+  await retryQuote.press('Enter', { timeout: 10_000 });
+  const requests = await page.evaluate(
+    () =>
+      JSON.parse(
+        document.documentElement.dataset.actionSubmissions ?? '[]'
+      ) as ActionMessageRequest[]
+  );
+  expect(requests).toHaveLength(2);
+  expect(requests[0].message).toMatchObject({
+    content: '> 見積書を初期設定までに絞ります。\n\n対象に基本設計も加えてください。',
+    feedback_source_step_id: 'commentary-3',
+  });
+  expect(requests[1]).toEqual(requests[0]);
 });

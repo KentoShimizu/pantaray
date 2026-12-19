@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useId, useRef, useState, type ReactNode } from 'react';
 import { Check, CircleAlert, Clipboard, PictureInPicture2 } from 'lucide-react';
 
 import type { ActionConversationView as ActionConversationViewModel } from '../../../electron/src/actions/actionConversationModel';
@@ -31,8 +31,10 @@ import {
 import { conversationSchedules } from '@/components/schedules/scheduleSelection';
 import { useHistoryLiveStages } from '@/hooks/useHistoryLiveStages';
 
+import { ActionFeedbackResult } from './ActionFeedbackResult';
 import { TaskTitle } from './TaskTitle';
 import { useActionTask } from './useActionTask';
+import { usePreviewScrollAnchor } from './usePreviewScrollAnchor';
 import './actionTaskPane.css';
 
 type ActionTaskPaneProps = {
@@ -92,6 +94,10 @@ export function ActionTaskPane({
   const contentRef = useRef<HTMLDivElement>(null);
   const answerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const focusConversation = useCallback(
+    () => answerRef.current?.focus({ preventScroll: true }),
+    []
+  );
   const submissionControlRef = useRef<HTMLButtonElement>(null);
   const [reopenRequested, setReopenRequested] = useState(false);
   const [openSmallFailed, setOpenSmallFailed] = useState(false);
@@ -160,6 +166,7 @@ export function ActionTaskPane({
 
   const [ratingBoxOpen, showRatingBox] = useRatingBoxOpen(() => textareaRef.current);
   const preview = renderPreview?.(view) ?? null;
+  const capturePreviewAnchor = usePreviewScrollAnchor(preview !== null);
   // An Action started from a suggestion opens with it, as the Overlay does.
   const approvedSuggestion = view?.action?.approved_suggestion ?? null;
   const suggestionLabel = t('history.status.suggestion');
@@ -248,7 +255,7 @@ export function ActionTaskPane({
         </div>
       </header>
       {preview}
-      <div className="action-task__scroll" ref={scrollRef}>
+      <div className="action-task__scroll" ref={scrollRef} onClickCapture={capturePreviewAnchor}>
         <div className="action-task__column" ref={contentRef}>
           <div className="action-task__conversation" ref={answerRef} tabIndex={-1}>
             {conversationStart}
@@ -315,6 +322,14 @@ export function ActionTaskPane({
                 <div ref={completionEndRef} aria-hidden="true" className="action-task__end" />
                 {view && renderFileChips ? renderFileChips(view) : null}
               </>
+            ) : null}
+            {view?.action ? (
+              <ActionFeedbackResult
+                actionId={actionId}
+                view={view}
+                completionId={status.completionEventId}
+                focusConversation={focusConversation}
+              />
             ) : null}
             {renderUnderConversation?.(
               status.kind === 'running' || status.kind === 'approval_pending'
