@@ -1,19 +1,17 @@
-"""render_html_page and save_html_as_pdf for a Suggestion's make stage.
+"""Offline HTML printing for background document makers.
 
 Each call prints in a browser session of its own, opened on the desktop app's
-browser engine for the Suggestion's run and closed when the call ends, however
-it ends. The run's goals take turns with that session. The page is any HTML file ``read`` may open, and it loads local files
-only where ``read`` may. What a run with nobody to ask may do is narrower than an
-Action's: the page never reaches the network, as make-stage commands never do,
-and the PDF is written only into the artifact folder, below a descriptor opened
-without following a link, while the folder is still the one pinned.
+browser engine for its owning background process. The call closes the session
+when it ends. The process's calls take turns with the session. The page and
+its local resources must be readable under the run's file scope. The page never
+reaches the network. The PDF is written below the pinned artifact folder,
+through a descriptor opened without following a link.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import sqlite3
 import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -32,11 +30,12 @@ from pantaray_agents.schema.agent.base import JSONValue
 from pantaray_agents.schema.websocket.server_messages import (
     BrowserFileTarget,
     BrowserNavigateOperation,
+    BrowserOperation,
     BrowserPrintOperation,
+    BrowserScreenshotOperation,
 )
 from pantaray_agents.tools.contract import (
     BrokerPolicyError,
-    JsonSchema,
     ReactToolCall,
     ReactToolDefinition,
     ReactToolResult,
@@ -59,10 +58,6 @@ from ...runtime.browser_relay import (
     close_browser_session,
     request_browser_operation,
 )
-from ...runtime.db_execution_context import resolve_local_runtime_db_config
-from ...runtime.job_types import SUGGESTION_PROCESS_KIND
-from ...runtime.runtime_env import read_local_runtime_db_config
-from ...storage.migrations.connection import configure_connection
 from ..brokering.action_path_policy import WRITE_PATH_DENIED
 from ..brokering.broker_browser import browser_page_policy
 from ..brokering.printed_pages import draw_printed_pages, resolve_html_file
@@ -75,7 +70,7 @@ from .commands import PinnedFolder
 
 RENDER_HTML_PAGE_TOOL_ID = "render_html_page"
 SAVE_HTML_AS_PDF_TOOL_ID = "save_html_as_pdf"
-_PATH: JsonSchema = {"type": "string", "minLength": 1, "pattern": r"\S"}
+_PATH: dict[str, JSONValue] = {"type": "string", "minLength": 1, "pattern": r"\S"}
 _PAGE_RULES = (
     "The page is laid out for print by the Pantaray desktop app's built-in "
     "browser engine, with its print CSS and @page rules (A4 when it sets no "
@@ -91,7 +86,7 @@ BLOCKED_REQUESTS_NOTE: Final = "Some resources were refused; see blocked_request
 _RETRY_ONCE_HINT: Final = (
     "Try once more; if it fails again, tell the user the page could not be checked."
 )
-# Only the codes a navigate to a local file and a print can end in have a hint.
+# Only operations on the offline local page can produce these hints.
 _FAILURE_HINTS: Final[dict[BrowserRelayFailureCode, str]] = {
     "BROWSER_NAVIGATION_FAILED": "Check that the file is a complete HTML page.",
     "BROWSER_TIMED_OUT": (
@@ -108,26 +103,29 @@ _FAILURE_HINTS: Final[dict[BrowserRelayFailureCode, str]] = {
     "BROWSER_RELAY_TIMED_OUT": _RETRY_ONCE_HINT,
     "BROWSER_INTEGRITY_FAILED": _RETRY_ONCE_HINT,
 }
-_SUGGESTION_PROCESS_SQL = """
-SELECT process_id FROM processes
-WHERE user_id = ? AND kind = ? AND suggestion_id = ?
-"""
-
 type _Run = Callable[[ReactToolCall, BaseModel], Awaitable[ReactToolResult]]
 
 
 @dataclass(frozen=True, slots=True)
-class _Printed:
+class BackgroundHtmlCapture:
     pdf: bytes
     blocked: tuple[BrowserBlockedRequest, ...]
+    screen: BrowserOperationDone | None
 
 
 @dataclass(frozen=True, slots=True)
-class SuggestionHtmlPages:
+class BackgroundBrowserOwner:
+    db_path: Path
+    busy_timeout_ms: int
+    user_id: str
+    process_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundHtmlPages:
     files: ReadOnlyFileTools  # the run's read scope and its own folder
     folder: PinnedFolder
-    user_id: str
-    run_id: str
+    resolve_owner: Callable[[], BackgroundBrowserOwner | None]
     # Held from navigating to closing: the session is the run's, and another
     # goal's call would print this page or close the session under it.
     browser_turn: asyncio.Lock
@@ -159,7 +157,7 @@ class SuggestionHtmlPages:
                 name=SAVE_HTML_AS_PDF_TOOL_ID,
                 description=(
                     "Print a local .html or .htm file, by the absolute path read "
-                    "takes, and save it as a PDF in this Suggestion's artifact "
+                    "takes, and save it as a PDF in this run's artifact "
                     f"folder, `{self.folder.path}`, and nowhere else: pdf_path "
                     "ends in .pdf and is relative to that folder, in a "
                     "subfolder that already exists; a file there is replaced. "
@@ -200,42 +198,36 @@ class SuggestionHtmlPages:
 
         return execute
 
-    async def _print(self, raw_path: str) -> tuple[ReadTarget, _Printed]:
+    async def capture(
+        self, raw_path: str, *, include_screen: bool = False
+    ) -> tuple[ReadTarget, BackgroundHtmlCapture]:
+        """Capture offline screen and print evidence in one isolated session."""
         scope = self.files.scope
         target = resolve_html_file(scope=scope, raw_path=raw_path)
-        db_path, busy_timeout_ms = resolve_local_runtime_db_config(
-            fallback=read_local_runtime_db_config
-        )
-        # The run's own process owns the session: it stays live until the job
-        # ends, so the sweep never closes the session while this call prints.
-        owner = _suggestion_process_id(
-            db_path, busy_timeout_ms, user_id=self.user_id, suggestion_id=self.run_id
-        )
+        owner = self.resolve_owner()
         if owner is None:
             raise _print_failed(
                 target,
                 BrowserRelayFailed(
                     code="BROWSER_SESSION_GONE",
-                    message="This Suggestion has no run to own a browser.",
+                    message="This background job has no run to own a browser.",
                     network=(),
                 ),
             )
         # The network is off, as for make-stage commands: the page reaches no host.
         policy = browser_page_policy(scope, allow_network=False)
 
-        async def operate(
-            operation: BrowserNavigateOperation | BrowserPrintOperation,
-        ) -> BrowserOperationDone:
+        async def operate(operation: BrowserOperation) -> BrowserOperationDone:
             outcome = await request_browser_operation(
-                db_path=db_path,
-                busy_timeout_ms=busy_timeout_ms,
-                user_id=self.user_id,
-                owner_process_id=owner,
+                db_path=owner.db_path,
+                busy_timeout_ms=owner.busy_timeout_ms,
+                user_id=owner.user_id,
+                owner_process_id=owner.process_id,
                 browser="pantaray",
                 user_browser=None,
                 operation=operation,
                 policy=policy,
-                # A Suggestion has no Action whose chat could show the page.
+                # Background printing never uses a visible Action browser panel.
                 action_id=None,
             )
             if isinstance(outcome, BrowserRelayFailed):
@@ -252,22 +244,33 @@ class SuggestionHtmlPages:
                         ),
                     )
                 )
+                screen = (
+                    await operate(
+                        BrowserScreenshotOperation(action="screenshot", full_page=True)
+                    )
+                    if include_screen
+                    else None
+                )
                 printed = await operate(BrowserPrintOperation(action="print"))
             finally:
-                await close_browser_session(owner_process_id=owner, browser="pantaray")
+                await close_browser_session(
+                    owner_process_id=owner.process_id, browser="pantaray"
+                )
         # The relay has verified the PDF a print answer claims.
         assert printed.artifact is not None
-        return target, _Printed(
+        return target, BackgroundHtmlCapture(
             pdf=printed.artifact,
             blocked=(
                 *loaded.result.page_data.blocked,
+                *(() if screen is None else screen.result.page_data.blocked),
                 *printed.result.page_data.blocked,
             ),
+            screen=screen,
         )
 
     async def _render(self, call: ReactToolCall, request: BaseModel) -> ReactToolResult:
         assert isinstance(request, RenderHtmlPageToolArgs)
-        target, printed = await self._print(request.path)
+        target, printed = await self.capture(request.path)
         drawn, message = await draw_printed_pages(
             pdf=printed.pdf,
             name=target.display_path,
@@ -298,7 +301,7 @@ class SuggestionHtmlPages:
         assert isinstance(request, SaveHtmlAsPdfToolArgs)
         # Refused before printing, so a call that cannot be saved never prints.
         relative = folder_relative(self.folder.path, request.pdf_path)
-        target, printed = await self._print(request.path)
+        target, printed = await self.capture(request.path)
         replaced = await asyncio.to_thread(self._write, relative, printed.pdf)
         notes = [f"Saved {target.display_path} as {relative}."]
         if replaced:
@@ -350,18 +353,7 @@ class SuggestionHtmlPages:
         return existing is not None
 
 
-def _suggestion_process_id(
-    db_path: Path, busy_timeout_ms: int, *, user_id: str, suggestion_id: str
-) -> str | None:
-    with sqlite3.connect(db_path) as connection:
-        configure_connection(connection, busy_timeout_ms)
-        row = connection.execute(
-            _SUGGESTION_PROCESS_SQL, (user_id, SUGGESTION_PROCESS_KIND, suggestion_id)
-        ).fetchone()
-    return None if row is None else str(row[0])
-
-
-def _blocked_requests_output(printed: _Printed) -> list[JSONValue]:
+def _blocked_requests_output(printed: BackgroundHtmlCapture) -> list[JSONValue]:
     return [
         {"reason": blocked.reason, "url": blocked.url} for blocked in printed.blocked
     ]
@@ -411,5 +403,6 @@ __all__ = [
     "BLOCKED_REQUESTS_NOTE",
     "RENDER_HTML_PAGE_TOOL_ID",
     "SAVE_HTML_AS_PDF_TOOL_ID",
-    "SuggestionHtmlPages",
+    "BackgroundBrowserOwner",
+    "BackgroundHtmlPages",
 ]

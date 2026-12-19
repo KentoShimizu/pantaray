@@ -37,6 +37,7 @@ from pantaray_agents.local_runtime.integrations.search import (
 )
 from pantaray_agents.local_runtime.memory_catalog.memory_indexes import (
     load_memory_heads,
+    project_instruction_documents,
     render_memory_indexes,
 )
 from pantaray_agents.local_runtime.runtime.bootstrap import (
@@ -191,8 +192,10 @@ async def initialize_context(
     )
 
 
-def ensure_memory_indexes(state: ActionAgentState, *, user_id: str) -> None:
-    """Read the memory indexes the head shows from the revisions the Action reads.
+def ensure_memory_indexes(
+    state: ActionAgentState, *, user_id: str, project_ids: tuple[str, ...] = ()
+) -> None:
+    """Read the indexes and explicitly referenced project instructions from pinned revisions.
 
     The revisions are the ones pinned in the Action's manifest as read-only
     folders, so an index's links resolve in the folders the Action is given.
@@ -218,15 +221,18 @@ def ensure_memory_indexes(state: ActionAgentState, *, user_id: str) -> None:
         user_id=user_id,
         manifest_id=execution_context.manifest_id,
     )
-    indexes = render_memory_indexes(
-        load_memory_heads(
-            db_path=db_path,
-            busy_timeout_ms=busy_timeout_ms,
-            artifact_root=artifact_root,
-            user_id=user_id,
-            revisions=revisions,
-        )
+    memory = load_memory_heads(
+        db_path=db_path,
+        busy_timeout_ms=busy_timeout_ms,
+        artifact_root=artifact_root,
+        user_id=user_id,
+        revisions=revisions,
     )
+    context["project_standing_instructions"] = [
+        document.content
+        for document in project_instruction_documents(memory, project_ids)
+    ]
+    indexes = render_memory_indexes(memory, project_ids=project_ids)
     if context.get("memory_indexes") == indexes:
         return
     context["memory_indexes"] = indexes

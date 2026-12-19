@@ -4,8 +4,12 @@ import json
 import logging
 import sqlite3
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from threading import Event
 
 import pytest
 from fastapi import FastAPI
@@ -33,6 +37,7 @@ from pantaray_agents.application.action.resume_service import (
 )
 from pantaray_agents.auth_http import get_current_user_id_from_token
 from pantaray_agents.local_runtime.agent_state import LocalActionRepository
+from pantaray_agents.local_runtime.hooks.events import ActionTurnEnded
 from pantaray_agents.local_runtime.memory_catalog.checkpoint import (
     serialize_memory_draft,
 )
@@ -41,6 +46,7 @@ from pantaray_agents.local_runtime.memory_catalog.models import MemoryDocument
 from pantaray_agents.local_runtime.memory_catalog.repository import (
     ensure_preparing_node,
 )
+from pantaray_agents.local_runtime.runtime import action_messages as submission
 from pantaray_agents.local_runtime.runtime.action_approval_review import (
     action_request_rows,
     action_request_words,
@@ -78,6 +84,9 @@ from pantaray_agents.local_runtime.runtime.job_payload_builder import (
 from pantaray_agents.local_runtime.runtime.job_queue_runtime import (
     claim_next_pending_action_job,
 )
+from pantaray_agents.local_runtime.runtime.process_events import (
+    append_local_action_step_event,
+)
 from pantaray_agents.local_runtime.runtime.session_store import (
     import_desktop_session,
     mark_configured,
@@ -101,8 +110,10 @@ from pantaray_agents.local_runtime.tooling.agent_experience.action_history impor
     ActionTurnWindow,
     AgentExperienceActionHistoryTools,
 )
+from pantaray_agents.routers import action_messages as message_router
 from pantaray_agents.routers.local.registry import register_local_routers
 from pantaray_agents.schema.action_conversation import (
+    ActionAssistantMessageEventData,
     ActionConversationPage,
     UserEntry,
 )
@@ -110,10 +121,16 @@ from pantaray_agents.schema.agent.action import (
     ActionAgentRequest,
     ActionUserMessageInput,
     RuntimeStateCheckpointPayload,
+    StepType,
     SuggestionApprovalInput,
 )
-from pantaray_agents.schema.agent.base import AgentError
+from pantaray_agents.schema.agent.action_assistant_message import (
+    ActionAssistantMessageStep,
+    ActionLlmTurnCommit,
+)
+from pantaray_agents.schema.agent.base import AgentError, StepStatusType
 from pantaray_agents.schema.repositories.repository import RepositoryResult
+from pantaray_agents.tasks.action_user_message import parse_action_user_message
 from pantaray_agents.tasks.types import ActionJobRuntimePayload
 from pantaray_agents.tools.contract import ReactToolCall, ToolCallEnvelope
 from pantaray_llm.profiles.subagent_models import SUBAGENT_MODEL_SETTINGS
@@ -186,6 +203,75 @@ def _message(
             "language": "ja",
         },
     }
+
+
+def test_message_waits_for_a_competing_writer_and_replays_without_duplication(
+    runtime_client: tuple[TestClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, db_path = runtime_client
+    monkeypatch.setenv("LOCAL_DB_BUSY_TIMEOUT_MS", "1")
+    began_write = Event()
+
+    def trace_begin(sql: str) -> None:
+        if sql == "BEGIN IMMEDIATE":
+            began_write.set()
+
+    def watch_connection(connection: sqlite3.Connection, busy_timeout_ms: int) -> None:
+        configure_connection(connection, busy_timeout_ms)
+        connection.set_trace_callback(trace_begin)
+
+    monkeypatch.setattr(submission, "configure_connection", watch_connection)
+    request = _message("contended", "Continue after storage becomes available")
+    with (
+        closing(sqlite3.connect(db_path)) as writer,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        writer.execute("BEGIN IMMEDIATE")
+        sending = executor.submit(client.post, MESSAGES_PATH, json=request)
+        try:
+            assert began_write.wait(timeout=5)
+            # Keep the writer locked beyond the configured background timeout.
+            with pytest.raises(TimeoutError):
+                sending.result(timeout=0.25)
+        finally:
+            writer.rollback()
+        response = sending.result(timeout=5)
+
+    assert response.status_code == 200, response.text
+    replay = client.post(MESSAGES_PATH, json=request)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == response.json()
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM agent_action_steps WHERE user_message_id = ?",
+            ("contended",),
+        ).fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone() == (1,)
+
+
+def test_message_reports_the_database_still_busy_without_saving_the_turn(
+    runtime_client: tuple[TestClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, db_path = runtime_client
+    monkeypatch.setattr(
+        message_router,
+        "submit_canonical_action_message",
+        partial(submit_action_message, write_lock_timeout_ms=1),
+    )
+    with closing(sqlite3.connect(db_path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        response = client.post(MESSAGES_PATH, json=_message("busy", "Wait"))
+        writer.rollback()
+
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["error_code"] == "ACTION_MESSAGE_STORAGE_BUSY"
+    assert detail["error_message"] == "Local storage is busy. Try again."
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM agent_action_steps WHERE user_message_id = ?",
+            ("busy",),
+        ).fetchone() == (0,)
 
 
 def _claim_and_prepare(
@@ -342,6 +428,7 @@ def test_a_todo_pickup_shows_the_ai_text_and_never_its_request_as_the_users(
     assert state.status_code == 200, state.text
     assert ACTION_TODO_PICKUP_REQUEST_TEXT not in state.text
     page = ActionConversationPage.model_validate_json(state.text)
+    assert "feedback_source_step_id" not in state.json()["runs"][0]["entries"][0]
     assert [
         [(entry.step_kind, entry.content) for entry in run.entries] for run in page.runs
     ] == [[("assistant", todo_text)]]
@@ -358,6 +445,18 @@ def test_a_todo_pickup_shows_the_ai_text_and_never_its_request_as_the_users(
         )
         assert search.status_code == 200, search.text
         assert [item["action_id"] for item in search.json()["items"]] == found
+
+    reply = client.post(
+        MESSAGES_PATH,
+        json=_message(
+            "todo-followup",
+            f"> {todo_text}\n\nUse the latest figures.",
+            action_id=action_id,
+            expected_process_id=started.process_id,
+        ),
+    )
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["disposition"] == "pending"
 
 
 def test_a_reply_to_the_welcome_continues_it_as_an_ordinary_conversation(
@@ -577,6 +676,276 @@ def _terminal_checkpoint(
     return build_runtime_state_checkpoint(projected)
 
 
+async def _commit_feedback_source(
+    db_path: Path,
+    payload: ActionJobRuntimePayload,
+    preparation: ActionJobPreparation,
+) -> ActionAssistantMessageEventData:
+    action_id = payload["action_id"]
+    context = preparation.context
+    step_number = context.user_step_number + 1
+    local_step_number = context.user_step_local_step_number + 1
+    completed_at = now_utc_iso()
+    step = ActionAssistantMessageStep(
+        step_id="draft-commentary",
+        step_number=step_number,
+        local_step_number=local_step_number,
+        short_step_id=f"S-{local_step_number}-ASSISTANT",
+        content="The report currently uses a red cover.",
+        created_at=completed_at,
+    )
+    result = await LocalActionRepository(
+        db_path=db_path, busy_timeout_ms=BUSY_TIMEOUT_MS
+    ).save_action_step(
+        step_id="draft-think",
+        user_id=USER_ID,
+        action_id=action_id,
+        step_number=step_number + 1,
+        local_step_number=local_step_number + 1,
+        short_step_id=f"S-{local_step_number + 1}-THINK",
+        step_type=StepType.LLM_OUTPUT,
+        step_name="supervisor_think",
+        status=StepStatusType.SUCCESS,
+        goal_handle="S",
+        parent_step_id=context.user_step_id,
+        llm_response_text="Continue the report.",
+        runtime_state_checkpoint={"step": step_number + 2},
+        runtime_state_checkpoint_version=RUNTIME_STATE_CHECKPOINT_VERSION,
+        started_at=completed_at,
+        completed_at=completed_at,
+        llm_turn=ActionLlmTurnCommit(
+            user_step_id=context.user_step_id, messages=(step,)
+        ),
+    )
+    assert result.error is None
+    return ActionAssistantMessageEventData(
+        action_id=action_id,
+        process_id=payload["process_id"],
+        step_kind="assistant",
+        step_id=step.step_id,
+        step_number=step_number,
+        status="success",
+    )
+
+
+@pytest.mark.parametrize(
+    "state_at_send", ["running", "just_completed", "different_run"]
+)
+async def test_submit_keeps_the_exact_commentary_reference(
+    runtime_client: tuple[TestClient, Path], state_at_send: str
+) -> None:
+    client, db_path = runtime_client
+    first = client.post(
+        MESSAGES_PATH, json=_message("initial", "Write a report.")
+    ).json()
+    payload, preparation = _claim_and_prepare(db_path, claimed_by="worker:source")
+    source = await _commit_feedback_source(db_path, payload, preparation)
+    assert append_local_action_step_event(
+        db_path=db_path,
+        busy_timeout_ms=BUSY_TIMEOUT_MS,
+        process_id=source.process_id,
+        payload=source.model_dump(mode="json"),
+    )
+    active_process_id = source.process_id
+    if state_at_send != "running":
+        output, completed_at = "The report is complete.", now_utc_iso()
+        await ActionTerminalRepository(
+            db_path=db_path, busy_timeout_ms=BUSY_TIMEOUT_MS
+        ).finalize_action_job_terminal(
+            command=build_finalize_action_terminal_command(
+                process_completed_event_id="completed-report",
+                suggestion_id=None,
+                user_id=USER_ID,
+                command_id=preparation.context.command_id,
+                process_id=source.process_id,
+                action_id=source.action_id,
+                accepted_at=preparation.context.accepted_at,
+                completed_at=completed_at,
+                action_status="success",
+                final_output=output,
+                memory_draft_json=_memory_draft_json(db_path, source.action_id, output),
+            ),
+            job_id=payload["job_id"],
+            runtime_state_checkpoint=_terminal_checkpoint(
+                preparation, source.action_id, completed_at, output
+            ),
+        )
+        if state_at_send == "different_run":
+            following = client.post(
+                MESSAGES_PATH,
+                json=_message(
+                    "unquoted", "Prepare the review.", action_id=source.action_id
+                ),
+            )
+            assert following.status_code == 200, following.text
+            _claim_and_prepare(db_path, claimed_by="worker:review")
+            active_process_id = following.json()["process_id"]
+            assert active_process_id != source.process_id
+
+    correction = _message(
+        "fix-cover",
+        "Use a green cover.",
+        action_id=first["action_id"],
+        expected_process_id=active_process_id,
+    )
+    message = correction["message"]
+    assert isinstance(message, dict)
+    message["feedback_source_step_id"] = source.step_id
+    accepted = client.post(MESSAGES_PATH, json=correction)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["disposition"] == (
+        "started" if state_at_send == "just_completed" else "pending"
+    )
+    with closing(sqlite3.connect(db_path)) as connection:
+        stored = connection.execute(
+            """
+            SELECT feedback.user_message_json, feedback.user_request_text,
+                   feedback.expected_process_id, source.adopted_process_id
+            FROM agent_action_steps AS feedback
+            JOIN agent_action_steps AS source
+              ON source.step_id = json_extract(feedback.user_message_json, '$.feedback_source_step_id')
+            WHERE feedback.step_id = ?
+            """,
+            (accepted.json()["step_id"],),
+        ).fetchone()
+    assert stored is not None
+    assert (
+        parse_action_user_message(stored[0]).feedback_source_step_id == source.step_id
+    )
+    assert stored[1:] == ("Use a green cover.", active_process_id, source.process_id)
+
+    retried = client.post(MESSAGES_PATH, json=correction)
+    assert retried.status_code == 200
+    assert retried.json()["step_id"] == accepted.json()["step_id"]
+    message["feedback_source_step_id"] = "changed-source"
+    conflict = client.post(MESSAGES_PATH, json=correction)
+    assert conflict.status_code == 409
+    assert conflict.json() == {"type": "MessageIdentityConflict"}
+
+
+async def test_submit_rejects_unpublished_mismatched_or_other_action_commentary(
+    runtime_client: tuple[TestClient, Path],
+) -> None:
+    client, db_path = runtime_client
+    initial = client.post(
+        MESSAGES_PATH, json=_message("initial", "Write a report.")
+    ).json()
+    payload, preparation = _claim_and_prepare(db_path, claimed_by="worker:source")
+    correction = _message(
+        "fix-cover",
+        "Use a green cover.",
+        action_id=initial["action_id"],
+        expected_process_id=initial["process_id"],
+    )
+    message = correction["message"]
+    assert isinstance(message, dict)
+    message["feedback_source_step_id"] = "draft-commentary"
+
+    def assert_unavailable(
+        request: dict[str, object], *, path: str = MESSAGES_PATH
+    ) -> None:
+        rejected = client.post(path, json=request)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json() == {
+            "type": "ActionMessageValidationError",
+            "field": "message.feedback_source_step_id",
+            "reason": "invalid",
+            "limit": None,
+            "unit": None,
+        }
+
+    assert_unavailable(correction)  # The step does not exist at acceptance.
+    source = await _commit_feedback_source(db_path, payload, preparation)
+
+    def read_commentary() -> dict[str, object]:
+        return next(
+            entry
+            for run in _read_state(client, source.action_id)["runs"]
+            for entry in run["entries"]
+            if entry["step_id"] == source.step_id
+        )
+
+    before_publication = read_commentary()
+    assert before_publication == {
+        "step_kind": "assistant",
+        "step_id": source.step_id,
+        "step_number": source.step_number,
+        "content": "The report currently uses a red cover.",
+    }
+    assert_unavailable(correction)  # The step exists but has no publication.
+    assert append_local_action_step_event(
+        db_path=db_path,
+        busy_timeout_ms=BUSY_TIMEOUT_MS,
+        process_id=source.process_id,
+        payload=source.model_copy(update={"process_id": "other-run"}).model_dump(
+            mode="json"
+        ),
+    )
+    assert_unavailable(correction)
+    assert read_commentary() == before_publication
+    assert append_local_action_step_event(
+        db_path=db_path,
+        busy_timeout_ms=BUSY_TIMEOUT_MS,
+        process_id=source.process_id,
+        payload=source.model_dump(mode="json"),
+    )
+    assert read_commentary() == {
+        **before_publication,
+        "feedback_source_step_id": source.step_id,
+    }
+    other_action = client.post(
+        MESSAGES_PATH, json=_message("other-request", "Write another report.")
+    ).json()
+    _claim_and_prepare(db_path, claimed_by="worker:other")
+    other = _message(
+        "other-fix",
+        "Use a blue cover.",
+        action_id=other_action["action_id"],
+        expected_process_id=other_action["process_id"],
+    )
+    other["message"] = dict(message, message_id="other-fix")
+    assert_unavailable(other)
+    new = _message("new-with-source", "Open a new report.")
+    new["message"] = dict(message, message_id="new-with-source")
+    assert_unavailable(new)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    other_owner = "user-2"
+    other_owner_path = f"/v1/agents/users/{other_owner}/actions/messages"
+    import_desktop_session(
+        db_path=db_path,
+        busy_timeout_ms=BUSY_TIMEOUT_MS,
+        user_id=other_owner,
+        desktop_access_token="header.payload.signature",
+        expires_at="2099-01-01T00:00:00Z",
+        session_version="2",
+    )
+    app.dependency_overrides[get_current_user_id_from_token] = lambda: other_owner
+    try:
+        foreign = client.post(
+            other_owner_path, json=_message("foreign-request", "Write a short report.")
+        )
+        assert foreign.status_code == 200, foreign.text
+        foreign_action = foreign.json()
+        foreign_request = _message(
+            "foreign-fix",
+            "Use a blue cover.",
+            action_id=foreign_action["action_id"],
+            expected_process_id=foreign_action["process_id"],
+        )
+        foreign_request["message"] = dict(message, message_id="foreign-fix")
+        assert_unavailable(foreign_request, path=other_owner_path)
+    finally:
+        reset_desktop_session_store()
+        _import_session(db_path)
+        app.dependency_overrides[get_current_user_id_from_token] = lambda: USER_ID
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(
+            """SELECT COUNT(*) FROM agent_action_steps
+            WHERE user_message_id IN ('fix-cover', 'other-fix', 'new-with-source', 'foreign-fix')"""
+        ).fetchone() == (0,)
+
+
 @pytest.mark.parametrize("reply", [False, True])
 async def test_success_then_followup_projects_two_runs_and_one_history_item(
     runtime_client: tuple[TestClient, Path],
@@ -633,8 +1002,8 @@ async def test_success_then_followup_projects_two_runs_and_one_history_item(
         with sqlite3.connect(db_path) as connection:
             start, end = connection.execute(
                 "SELECT json_extract(payload_json, '$.turn_start_step_number'), json_extract(payload_json, '$.turn_end_step_number') "
-                "FROM hook_inbox WHERE json_extract(payload_json, '$.action_id') = ?",
-                (first_result["action_id"],),
+                "FROM hook_inbox WHERE event_name = ? AND json_extract(payload_json, '$.action_id') = ?",
+                (ActionTurnEnded.NAME, first_result["action_id"]),
             ).fetchone()
         memory_tools = AgentExperienceActionHistoryTools(
             db_path=db_path,
@@ -789,8 +1158,8 @@ async def test_success_then_followup_projects_two_runs_and_one_history_item(
         with sqlite3.connect(db_path) as connection:
             starts = connection.execute(
                 "SELECT json_extract(payload_json, '$.turn_start_step_number') AS start FROM hook_inbox "
-                "WHERE json_extract(payload_json, '$.action_id') = ? ORDER BY start",
-                (first_result["action_id"],),
+                "WHERE event_name = ? AND json_extract(payload_json, '$.action_id') = ? ORDER BY start",
+                (ActionTurnEnded.NAME, first_result["action_id"]),
             ).fetchall()
         assert starts == [(1,), (second_preparation.context.user_step_number,)]
 
@@ -1222,8 +1591,8 @@ async def test_a_resumed_run_reaches_its_own_terminal(
             row[0]
             for row in connection.execute(
                 "SELECT json_extract(payload_json, '$.source_id') FROM hook_inbox "
-                "WHERE json_extract(payload_json, '$.action_id') = ? ORDER BY delivery_id",
-                (action_id,),
+                "WHERE event_name = ? AND json_extract(payload_json, '$.action_id') = ? ORDER BY delivery_id",
+                (ActionTurnEnded.NAME, action_id),
             )
         ]
     # The stop and the resumed turn each own a turn, so neither key is the other.

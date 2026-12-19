@@ -3,6 +3,34 @@
 Each release's section becomes its notes on GitHub Releases. Write for people who use Pantaray,
 in English and Japanese: one short sentence per change, saying what changed for them, not how.
 
+## 0.7.3
+
+- Find finished drafts Pantaray prepared on its own in Ready, then add one to TODO or discard it.
+- Quote part of a finished result and ask for a change; Pantaray checks the revised version before showing it in the conversation.
+- Pantaray reviews slide decks against your request and project instructions before it presents them.
+- Instructions you give while correcting a result are kept for that project's later work.
+- Links to files a task produced keep opening after the task ends.
+- At most one suggestion opens on its own each time you start the app; the rest stay in History.
+- Ask Pantaray to revise a document to match a PDF in one of your project folders.
+- Pantaray can click buttons that stay in place on the screen after a page scrolls.
+- Responses from OpenAI models no longer hang after they finish.
+- Sending a message or stopping work no longer fails when Pantaray is busy saving.
+- Pantaray now gets its updates from github.com/KentoShimizu/pantaray.
+
+---
+
+- Pantaray が自分で用意した成果物を「Ready」で確認し、TODO に追加するか破棄できます。
+- 成果物の一部を引用して直しを頼むと、Pantaray が修正版を確かめてから会話に表示します。
+- スライド資料は、依頼内容とプロジェクトの指示に照らして確認してから表示します。
+- 成果物を直すときに伝えた指示は、そのプロジェクトの以降の作業にも使われます。
+- 作業で作られたファイルへのリンクは、作業が終わったあとも開けます。
+- アプリを起動するたびに自動で開く提案は 1 件までになり、残りは履歴にあります。
+- プロジェクトのフォルダにある PDF に合わせて、資料を直すよう頼めます。
+- ページをスクロールしたあとも、画面上に固定されたボタンを Pantaray が押せます。
+- OpenAI のモデルの応答が、終わったあとに止まったままになることがなくなりました。
+- Pantaray が保存中でも、メッセージの送信や停止が失敗しなくなりました。
+- アップデートの取得先が github.com/KentoShimizu/pantaray になりました。
+
 ## 0.7.2
 
 - Keep working in long conversations, with older steps available when Pantaray needs to look them up.
