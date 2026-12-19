@@ -918,7 +918,6 @@ def test_rebuild_omits_old_execution_turns_and_restores_the_same_history_window(
         head="head",
         system_instruction="system",
         tools=(),
-        scope_handles=("S",),
         sends_conversation=structured,
     )
     rendering = _make_agent()._runtime_services.rendering
